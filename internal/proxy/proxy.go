@@ -1,0 +1,252 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"path"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	ErrBlockedScheme  = errors.New("upstream scheme must be http or https")
+	ErrPrivateAddress = errors.New("upstream address resolves to private or loopback range")
+)
+
+// Options configures the streaming download proxy.
+type Options struct {
+	AllowPrivateUpstream bool
+	RequestTimeout       time.Duration
+	DialTimeout          time.Duration
+	MaxConcurrentPerIP   int
+	UserAgent            string
+	Client               *http.Client // Optional custom client for tests
+}
+
+// Streamer proxies validated download URLs with full Range/206 support.
+type Streamer struct {
+	opts      Options
+	client    *http.Client
+	bytesSent atomic.Uint64
+	active    atomic.Int64
+}
+
+// NewStreamer constructs a Streamer with safe defaults.
+func NewStreamer(opts Options) *Streamer {
+	if opts.RequestTimeout <= 0 {
+		opts.RequestTimeout = 0 // No total timeout on multi-GB streams; rely on dial + response header timeouts.
+	}
+	if opts.DialTimeout <= 0 {
+		opts.DialTimeout = 10 * time.Second
+	}
+	if opts.UserAgent == "" {
+		opts.UserAgent = "dlproxy/1.0"
+	}
+
+	client := opts.Client
+	if client == nil {
+		dialer := &net.Dialer{
+			Timeout:   opts.DialTimeout,
+			KeepAlive: 30 * time.Second,
+		}
+		tr := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if !opts.AllowPrivateUpstream {
+					if err := checkAddrAllowed(ctx, addr); err != nil {
+						return nil, err
+					}
+				}
+				return dialer.DialContext(ctx, network, addr)
+			},
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          128,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+			DisableCompression:    true,
+		}
+		client = &http.Client{
+			Transport: tr,
+			Timeout:   opts.RequestTimeout,
+		}
+	}
+
+	return &Streamer{
+		opts:   opts,
+		client: client,
+	}
+}
+
+// BytesSent returns total streamed payload bytes.
+func (s *Streamer) BytesSent() uint64 {
+	return s.bytesSent.Load()
+}
+
+// ActiveStreams returns the number of in-flight upstream streams.
+func (s *Streamer) ActiveStreams() int64 {
+	return s.active.Load()
+}
+
+// ServeDownload streams targetURL to w, preserving Range requests and 206 responses.
+func (s *Streamer) ServeDownload(w http.ResponseWriter, r *http.Request, targetURL, filenameOverride string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	parsed, err := url.Parse(targetURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		http.Error(w, ErrBlockedScheme.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if !s.opts.AllowPrivateUpstream {
+		if err := checkURLHostAllowed(r.Context(), parsed); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+	}
+
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, parsed.String(), nil)
+	if err != nil {
+		http.Error(w, "invalid upstream request", http.StatusBadGateway)
+		return
+	}
+	upReq.Header.Set("User-Agent", s.opts.UserAgent)
+
+	// Forward range & conditional headers for aria2c / curl resume support.
+	for _, h := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
+		if v := r.Header.Get(h); v != "" {
+			upReq.Header.Set(h, v)
+		}
+	}
+
+	s.active.Add(1)
+	defer s.active.Add(-1)
+
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		if errors.Is(err, ErrPrivateAddress) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	copyHeaderIfPresent(w.Header(), resp.Header, "Content-Type")
+	copyHeaderIfPresent(w.Header(), resp.Header, "Content-Length")
+	copyHeaderIfPresent(w.Header(), resp.Header, "Content-Range")
+	copyHeaderIfPresent(w.Header(), resp.Header, "Accept-Ranges")
+	copyHeaderIfPresent(w.Header(), resp.Header, "ETag")
+	copyHeaderIfPresent(w.Header(), resp.Header, "Last-Modified")
+
+	if filenameOverride != "" {
+		safeName := sanitizeFilename(filenameOverride)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	} else {
+		copyHeaderIfPresent(w.Header(), resp.Header, "Content-Disposition")
+	}
+
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	buf := make([]byte, 64*1024)
+	flusher, canFlush := w.(http.Flusher)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			written, writeErr := w.Write(buf[:n])
+			s.bytesSent.Add(uint64(written))
+			if writeErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			if readErr != io.EOF {
+				return
+			}
+			break
+		}
+	}
+}
+
+func copyHeaderIfPresent(dst, src http.Header, key string) {
+	if v := src.Get(key); v != "" {
+		dst.Set(key, v)
+	}
+}
+
+func sanitizeFilename(name string) string {
+	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
+	base = strings.Map(func(r rune) rune {
+		if r < 32 || r == '"' || r == ';' {
+			return -1
+		}
+		return r
+	}, base)
+	if base == "" || base == "." || base == "/" {
+		return "download.bin"
+	}
+	return base
+}
+
+func checkURLHostAllowed(ctx context.Context, u *url.URL) error {
+	host := u.Hostname()
+	if host == "" {
+		return ErrPrivateAddress
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if isBlockedIP(ip) {
+			return ErrPrivateAddress
+		}
+		return nil
+	}
+	return checkHostAllowed(ctx, host)
+}
+
+func checkAddrAllowed(ctx context.Context, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if isBlockedIP(ip) {
+			return ErrPrivateAddress
+		}
+		return nil
+	}
+	return checkHostAllowed(ctx, host)
+}
+
+func checkHostAllowed(ctx context.Context, host string) error {
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return err
+	}
+	for _, ip := range ips {
+		if isBlockedIP(ip) {
+			return ErrPrivateAddress
+		}
+	}
+	return nil
+}
+
+func isBlockedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
