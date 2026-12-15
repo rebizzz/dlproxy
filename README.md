@@ -1,6 +1,6 @@
 # dlproxy
 
-A streaming HTTP download proxy. Upstream URLs are encrypted inside expiring, signed tokens, so clients only ever see a capability URL.
+A streaming HTTP download proxy. Upstream URLs are encrypted inside expiring, signed tokens, so clients only ever see a capability URL. Requires Go 1.27.5 or newer.
 
 - AES-256-GCM encrypted target URL, HMAC-SHA256 authenticated token
 - Streaming `GET` / `HEAD` with byte-transparent `Range` and `206` responses
