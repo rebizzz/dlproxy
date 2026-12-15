@@ -31,6 +31,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "dlproxy:", err)
 		os.Exit(1)
 	}
@@ -178,8 +181,8 @@ func loadServeConfig(args []string, stderr io.Writer) (serveConfig, error) {
 		return cfg, err
 	}
 
-	if cfg.ttl <= 0 || cfg.ttl > cfg.maxTTL {
-		return cfg, fmt.Errorf("ttl must be between 1ns and %s", cfg.maxTTL)
+	if cfg.ttl < time.Second || cfg.ttl > cfg.maxTTL {
+		return cfg, fmt.Errorf("ttl must be between 1s and %s", cfg.maxTTL)
 	}
 	if cfg.sessionTTL <= 0 {
 		return cfg, errors.New("session-ttl must be positive")
@@ -263,16 +266,21 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	httpServer := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           srv,
+		ReadTimeout:       30 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    16 << 10,
+		MaxHeaderBytes:    32 << 10,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
+	}
+	listener, err := net.Listen("tcp", cfg.addr)
+	if err != nil {
+		return err
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("listening", "addr", cfg.addr, "version", version)
-		errCh <- httpServer.ListenAndServe()
+		logger.Info("listening", "addr", listener.Addr().String(), "version", version)
+		errCh <- httpServer.Serve(listener)
 	}()
 
 	select {
@@ -281,7 +289,6 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("shutdown incomplete", "error", err)
-			return err
 		}
 		return nil
 	case err := <-errCh:
@@ -310,8 +317,8 @@ func runMint(args []string, stdout, stderr io.Writer) error {
 	if *target == "" {
 		return errors.New("--url is required")
 	}
-	if *ttl <= 0 || *ttl > *maxTTL {
-		return fmt.Errorf("ttl must be between 1ns and %s", *maxTTL)
+	if *ttl < time.Second || *ttl > *maxTTL {
+		return fmt.Errorf("ttl must be between 1s and %s", *maxTTL)
 	}
 
 	keyRing, err := loadKeyRing()

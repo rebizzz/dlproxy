@@ -34,8 +34,9 @@ var (
 	ErrIPMismatch          = errors.New("client ip not allowed for token")
 	ErrASNMismatch         = errors.New("client asn not allowed for token")
 	ErrInvalidTarget       = errors.New("invalid target url")
+	ErrTokenTooLong        = errors.New("token too large")
 	ErrInvalidClientIP     = errors.New("invalid client ip")
-	ErrInvalidTTL          = errors.New("ttl must be positive")
+	ErrInvalidTTL          = errors.New("ttl must be at least 1s")
 	ErrInvalidMaxDownloads = errors.New("max_downloads must be non-negative")
 )
 
@@ -126,7 +127,7 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 	if err := validateTargetURL(req.TargetURL); err != nil {
 		return "", err
 	}
-	if req.TTL <= 0 {
+	if req.TTL < time.Second {
 		return "", ErrInvalidTTL
 	}
 	if req.MaxDownloads < 0 {
@@ -177,7 +178,11 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 	body := base64.RawURLEncoding.EncodeToString(payload)
 	signingInput := fmt.Sprintf("v%d.%s", Version, body)
 	signature := computeHMAC(kp.hmacKey[:], []byte(signingInput))
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
+	token := signingInput + "." + base64.RawURLEncoding.EncodeToString(signature)
+	if len(token) > maxTokenSize {
+		return "", ErrTokenTooLong
+	}
+	return token, nil
 }
 
 func (kr *KeyRing) Open(rawToken string, clientIP netip.Addr, now time.Time) (*VerifiedToken, error) {

@@ -68,7 +68,7 @@ Response:
 
 ### `GET|HEAD /download/{token}`
 
-Streams the upstream resource. The response always carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`. Upstream failures are reported as a generic `502`; upstream URLs and bodies are never relayed.
+Streams the upstream resource. The response always carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`. Upstream failures are reported as a generic `502` (`504` on timeout); upstream URLs and bodies are never relayed.
 
 ### `GET /healthz`, `GET /metrics`
 
@@ -104,13 +104,13 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 
 ## Security model
 
-**Tokens.** `v1.<base64url(payload)>.<base64url(hmac)>`. The payload is JSON containing the AES-GCM ciphertext of the target URL, expiry, optional IP prefix, ASN, filename and quota. The HMAC is verified before the payload is decoded. Key derivation uses SHA-256 with distinct domain-separation prefixes; keys shorter than 16 bytes are rejected. Clock skew is 30 seconds. Rotating a key only requires adding it under a new ID and moving `DLPROXY_ACTIVE_KEY_ID`.
+**Tokens.** `v1.<base64url(payload)>.<base64url(hmac)>`. The payload is JSON containing the AES-GCM ciphertext of the target URL, expiry, optional IP prefix, ASN, filename and quota. The HMAC is verified before the payload is decoded. Key derivation uses SHA-256 with distinct domain-separation prefixes; keys shorter than 16 bytes are rejected. Clock skew tolerance is 30 seconds on both issuance and expiry. Rotating a key only requires adding it under a new ID and moving `DLPROXY_ACTIVE_KEY_ID`.
 
-**SSRF.** The target scheme must be `http` or `https`, and the userinfo component is rejected. Address checks run inside `net.Dialer.ControlContext`, so the IP actually being connected to is validated. Loopback, private, link-local, multicast, unspecified, CGNAT, benchmarking, documentation, NAT64, 6to4 and `240.0.0.0/4` ranges are blocked. Ports default to `80,443`. Redirects are re-validated. With `--proxy-from-env` the dial target is the proxy, so connect-time checks cannot see the upstream address. Targets are still resolved and rejected before each request and on every redirect, but the proxy resolves the host again, which leaves a narrow DNS-rebinding window. Only enable this with a trusted egress proxy.
+**SSRF.** The target scheme must be `http` or `https`, and the userinfo component is rejected. Address checks run inside `net.Dialer.ControlContext`, so the IP actually being connected to is validated. Loopback, private, link-local, multicast, unspecified, CGNAT, benchmarking, documentation, NAT64, 6to4, Teredo and embedded IPv4-in-IPv6 forms are blocked. Ports default to `80,443`. Redirects are re-validated. With `--proxy-from-env` the dial target is the proxy, so connect-time checks cannot see the upstream address. Targets are still resolved and rejected before each request and on every redirect, but the proxy resolves the host again, which leaves a narrow DNS-rebinding window. Only enable this with a trusted egress proxy.
 
-**Client identity.** `X-Forwarded-For` is honored only when the immediate peer is in `--trusted-proxies`, and the chain is read right to left. `CF-Connecting-IP` and `CF-Connecting-ASN` are honored only when the peer is in `--trusted-cdn-proxies`. Do not put a shared default route in either list.
+**Client identity.** `X-Forwarded-For` is honored only when the immediate peer is in `--trusted-proxies`, and the chain is read right to left. `CF-Connecting-IP` and `CF-Connecting-ASN` are honored only when the peer is in `--trusted-cdn-proxies`; a peer that is only in the CDN list does not get `X-Forwarded-For` parsed. Do not put a shared default route in either list.
 
-**Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot. Range requests share the slot of the last committed download for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots. The window is fixed at the start of that download and is not extended by range requests. Set `--usage-file` to persist committed counters across restarts.
+**Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot, and `HEAD` requests never consume one. Range requests share the slot of the last committed download for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots. The window is fixed at the start of that download and is not extended by range requests. Set `--usage-file` to persist committed counters across restarts.
 
 **Streaming.** Responses are streamed with a pooled buffer. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file.
 

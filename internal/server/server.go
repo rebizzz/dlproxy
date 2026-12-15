@@ -194,6 +194,10 @@ func (s *Server) handleMint(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "ttl_seconds must be positive")
 			return
 		}
+		if *body.TTLSeconds > int64(s.cfg.MaxTTL/time.Second) {
+			writeJSONError(w, http.StatusBadRequest, "ttl exceeds maximum")
+			return
+		}
 		ttl = time.Duration(*body.TTLSeconds) * time.Second
 	}
 	if ttl > s.cfg.MaxTTL {
@@ -384,6 +388,7 @@ func tokenErrorMessage(err error) string {
 
 func isInvalidMint(err error) bool {
 	return errors.Is(err, token.ErrInvalidTarget) ||
+		errors.Is(err, token.ErrTokenTooLong) ||
 		errors.Is(err, token.ErrInvalidTTL) ||
 		errors.Is(err, token.ErrInvalidMaxDownloads) ||
 		errors.Is(err, token.ErrInvalidClientIP)

@@ -97,6 +97,10 @@ func TestRunServeValidatesConfig(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ttl") {
 		t.Fatalf("expected ttl validation error, got %v", err)
 	}
+	err = run(context.Background(), []string{"serve", "-ttl", "500ms"}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "ttl") {
+		t.Fatalf("expected sub-second ttl validation error, got %v", err)
+	}
 }
 
 func TestRunMintJSON(t *testing.T) {

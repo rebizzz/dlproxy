@@ -32,7 +32,10 @@ func TestFromRequest(t *testing.T) {
 		netip.MustParsePrefix("10.0.0.0/8"),
 		netip.MustParsePrefix("2409:40e5::/32"),
 	}
-	trustedCDN := []netip.Prefix{netip.MustParsePrefix("10.5.0.0/16")}
+	trustedCDN := []netip.Prefix{
+		netip.MustParsePrefix("10.5.0.0/16"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+	}
 
 	tests := []struct {
 		name       string
@@ -57,6 +60,24 @@ func TestFromRequest(t *testing.T) {
 			remoteAddr: "10.5.1.1:1234",
 			headers:    map[string]string{"CF-Connecting-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.1"},
 			want:       "203.0.113.7",
+		},
+		{
+			name:       "IPv4-mapped hop is unmapped",
+			remoteAddr: "10.1.2.3:1234",
+			headers:    map[string]string{"X-Forwarded-For": "::ffff:203.0.113.1"},
+			want:       "203.0.113.1",
+		},
+		{
+			name:       "CDN-only peer uses Cloudflare header",
+			remoteAddr: "192.0.2.50:1234",
+			headers:    map[string]string{"CF-Connecting-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.1"},
+			want:       "203.0.113.7",
+		},
+		{
+			name:       "CDN-only peer without Cloudflare header uses peer",
+			remoteAddr: "192.0.2.50:1234",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.1"},
+			want:       "192.0.2.50",
 		},
 		{
 			name:       "non-CDN trusted peer ignores Cloudflare header",

@@ -23,7 +23,8 @@ func Parse(hostport string) netip.Addr {
 // FromRequest resolves the client IP using the trusted proxy lists.
 func FromRequest(r *http.Request, trusted, trustedCDN []netip.Prefix) netip.Addr {
 	peer := Parse(r.RemoteAddr)
-	if !IsTrusted(peer, trusted) {
+	isTrustedPeer := IsTrusted(peer, trusted)
+	if !isTrustedPeer && !IsTrusted(peer, trustedCDN) {
 		return peer
 	}
 
@@ -33,6 +34,9 @@ func FromRequest(r *http.Request, trusted, trustedCDN []netip.Prefix) netip.Addr
 				return addr.Unmap()
 			}
 		}
+	}
+	if !isTrustedPeer {
+		return peer
 	}
 
 	hops := forwardedFor(r)

@@ -216,6 +216,7 @@ func TestSealValidation(t *testing.T) {
 	}{
 		{"zero ttl", MintRequest{TargetURL: "https://example.com/a", Now: now}, ErrInvalidTTL},
 		{"negative ttl", MintRequest{TargetURL: "https://example.com/a", TTL: -time.Minute, Now: now}, ErrInvalidTTL},
+		{"sub-second ttl", MintRequest{TargetURL: "https://example.com/a", TTL: 500 * time.Millisecond, Now: now}, ErrInvalidTTL},
 		{"negative downloads", MintRequest{TargetURL: "https://example.com/a", TTL: time.Minute, MaxDownloads: -1, Now: now}, ErrInvalidMaxDownloads},
 		{"bad scheme", MintRequest{TargetURL: "file:///etc/passwd", TTL: time.Minute, Now: now}, ErrInvalidTarget},
 		{"userinfo", MintRequest{TargetURL: "https://user:pass@example.com/a", TTL: time.Minute, Now: now}, ErrInvalidTarget},
@@ -227,6 +228,21 @@ func TestSealValidation(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestSealRejectsOversizedToken(t *testing.T) {
+	kr, err := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := MintRequest{
+		TargetURL: "https://example.com/" + strings.Repeat("a", maxTokenSize),
+		TTL:       time.Minute,
+		Now:       time.Now().UTC(),
+	}
+	if _, err := kr.Seal(req); !errors.Is(err, ErrTokenTooLong) {
+		t.Fatalf("got %v, want %v", err, ErrTokenTooLong)
 	}
 }
 

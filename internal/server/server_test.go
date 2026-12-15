@@ -418,6 +418,8 @@ func TestMintValidation(t *testing.T) {
 		{"unknown field", `{"url":"https://example.com/a.zip","max_download":1}`, http.StatusBadRequest},
 		{"zero ttl", `{"url":"https://example.com/a.zip","ttl_seconds":0}`, http.StatusBadRequest},
 		{"over max ttl", `{"url":"https://example.com/a.zip","ttl_seconds":999999999}`, http.StatusBadRequest},
+		{"ttl overflow", `{"url":"https://example.com/a.zip","ttl_seconds":18446744074}`, http.StatusBadRequest},
+		{"oversized filename", `{"url":"https://example.com/a.zip","filename":"` + strings.Repeat("a", 20<<10) + `"}`, http.StatusBadRequest},
 		{"bad scheme", `{"url":"file:///etc/passwd"}`, http.StatusBadRequest},
 	}
 	for _, tc := range tests {
