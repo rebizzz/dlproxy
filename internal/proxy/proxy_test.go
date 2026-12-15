@@ -462,6 +462,48 @@ func TestRequestedRangeNotSatisfiable(t *testing.T) {
 	if result.Status != http.StatusRequestedRangeNotSatisfiable {
 		t.Fatalf("status=%d, want 416", result.Status)
 	}
+	if strings.Contains(rec.Body.String(), "invalid range") {
+		t.Fatalf("upstream body leaked: %q", rec.Body.String())
+	}
+}
+
+func TestRangeNotSatisfiableHidesUpstreamErrorBody(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Range", "bytes */256")
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		_, _ = io.WriteString(w, "<Error><Bucket>secret-origin-bucket</Bucket></Error>")
+	}))
+	defer origin.Close()
+
+	s := NewStreamer(Options{AllowPrivateUpstream: true})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Range", "bytes=1024-2048")
+	rec := httptest.NewRecorder()
+	result := s.ServeDownloadWithClientIP(rec, req, origin.URL, "", netip.Addr{})
+	if result.Status != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("status=%d, want 416", result.Status)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "secret-origin-bucket") || strings.Contains(body, "Error") {
+		t.Fatalf("upstream body leaked: %q", body)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes */256" {
+		t.Fatalf("Content-Range = %q, want bytes */256", got)
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("Content-Encoding = %q, want empty", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("Cache-Control = %q, want private, no-store", got)
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+		t.Fatalf("Content-Type = %q, want text/plain", got)
+	}
 }
 
 func TestConcurrencySlotReleasedOnFailure(t *testing.T) {

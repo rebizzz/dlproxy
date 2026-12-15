@@ -204,6 +204,14 @@ func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Requ
 		s.logger.Warn("upstream rejected", "status", resp.StatusCode)
 		return writeError(w, http.StatusBadGateway, "upstream unavailable", fmt.Errorf("upstream status %d", resp.StatusCode))
 	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		s.copyResponseHeaders(w.Header(), resp.Header, target, filename)
+		w.Header().Del("Content-Length")
+		w.Header().Del("Content-Encoding")
+		w.Header().Set("Cache-Control", "private, no-store")
+		http.Error(w, "requested range not satisfiable", resp.StatusCode)
+		return Result{Status: resp.StatusCode}
+	}
 
 	s.copyResponseHeaders(w.Header(), resp.Header, target, filename)
 	w.Header().Set("X-Content-Type-Options", "nosniff")

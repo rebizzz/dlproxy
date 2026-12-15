@@ -112,7 +112,7 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 
 **Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot, and `HEAD` requests never consume one. Range requests share the slot of the last committed download for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots. The window is fixed at the start of that download and is not extended by range requests. Set `--usage-file` to persist committed counters across restarts.
 
-**Streaming.** Responses are streamed with a pooled buffer. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file.
+**Streaming.** Responses are streamed with a pooled buffer. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file. `416` responses keep the upstream `Content-Range` header but replace the upstream body with a fixed message.
 
 ## Operational notes
 
