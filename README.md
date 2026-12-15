@@ -6,7 +6,7 @@ A streaming HTTP download proxy. Upstream URLs are encrypted inside expiring, si
 - Streaming `GET` / `HEAD` with byte-transparent `Range` and `206` responses
 - Connect-time SSRF protection with port allowlisting
 - Per-client and global concurrency limits, optional per-client bandwidth limit
-- Client IP/CIDR and ASN binding, one-time download quotas
+- Client IP/CIDR and ASN binding, one-time download quotas (optionally persisted)
 - Prometheus metrics, structured logs, graceful shutdown
 
 ## Quick start
@@ -81,7 +81,7 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 | Environment variable | Flag | Default | Description |
 |---|---|---|---|
 | `DLPROXY_SECRET` | | | Master secret, at least 16 bytes. Use `openssl rand -base64 32`. |
-| `DLPROXY_KEYS` | | | Key ring as `id:secret,id:secret` for rotation. Takes precedence over `DLPROXY_SECRET`. Secrets cannot contain commas. |
+| `DLPROXY_KEYS` | | | Key ring as `id:secret,id:secret` for rotation. Takes precedence over `DLPROXY_SECRET`. Escape a literal comma or backslash inside a secret as `\,` or `\\`. |
 | `DLPROXY_ACTIVE_KEY_ID` | | `1` | Key used to seal new tokens. |
 | `DLPROXY_ADDR` | `--addr` | `:8080` | Listen address. |
 | `DLPROXY_BASE_URL` | `--base-url` | | Public base URL used when minting links. |
@@ -89,6 +89,7 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 | `DLPROXY_TTL` | `--ttl` | `24h` | Default token lifetime. |
 | `DLPROXY_MAX_TTL` | `--max-ttl` | `720h` | Upper bound for token lifetime. |
 | `DLPROXY_SESSION_TTL` | `--session-ttl` | `10m` | Window in which range requests share a download slot. |
+| `DLPROXY_USAGE_FILE` | `--usage-file` | | File used to persist `max_downloads` counters across restarts. In-memory when empty. |
 | `DLPROXY_ALLOWED_PORTS` | `--allowed-ports` | `80,443` | Upstream ports permitted when SSRF protection is active. |
 | `DLPROXY_ALLOW_PRIVATE_UPSTREAM` | `--allow-private-upstream` | `false` | Allow loopback, private and reserved upstream addresses. |
 | `DLPROXY_TRUSTED_PROXIES` | `--trusted-proxies` | | CIDRs allowed to supply `X-Forwarded-For`. |
@@ -105,19 +106,26 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 
 **Tokens.** `v1.<base64url(payload)>.<base64url(hmac)>`. The payload is JSON containing the AES-GCM ciphertext of the target URL, expiry, optional IP prefix, ASN, filename and quota. The HMAC is verified before the payload is decoded. Key derivation uses SHA-256 with distinct domain-separation prefixes; keys shorter than 16 bytes are rejected. Clock skew is 30 seconds. Rotating a key only requires adding it under a new ID and moving `DLPROXY_ACTIVE_KEY_ID`.
 
-**SSRF.** The target scheme must be `http` or `https`, and the userinfo component is rejected. Address checks run inside `net.Dialer.ControlContext`, so the IP actually being connected to is validated. Loopback, private, link-local, multicast, unspecified, CGNAT, benchmarking, documentation, NAT64, 6to4 and `240.0.0.0/4` ranges are blocked. Ports default to `80,443`. Redirects are re-validated. With `--proxy-from-env` the dial target is the proxy; in that mode target filtering depends on the proxy.
+**SSRF.** The target scheme must be `http` or `https`, and the userinfo component is rejected. Address checks run inside `net.Dialer.ControlContext`, so the IP actually being connected to is validated. Loopback, private, link-local, multicast, unspecified, CGNAT, benchmarking, documentation, NAT64, 6to4 and `240.0.0.0/4` ranges are blocked. Ports default to `80,443`. Redirects are re-validated. With `--proxy-from-env` the dial target is the proxy, so connect-time checks cannot see the upstream address. Targets are still resolved and rejected before each request and on every redirect, but the proxy resolves the host again, which leaves a narrow DNS-rebinding window. Only enable this with a trusted egress proxy.
 
 **Client identity.** `X-Forwarded-For` is honored only when the immediate peer is in `--trusted-proxies`, and the chain is read right to left. `CF-Connecting-IP` and `CF-Connecting-ASN` are honored only when the peer is in `--trusted-cdn-proxies`. Do not put a shared default route in either list.
 
-**Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot. Concurrent range requests from the same client share one session for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots.
+**Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot. Range requests share the slot of the last committed download for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots. The window is fixed at the start of that download and is not extended by range requests. Set `--usage-file` to persist committed counters across restarts.
 
 **Streaming.** Responses are streamed with a pooled buffer. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file.
 
 ## Operational notes
 
-- `max_downloads` state is in memory and resets on restart.
+- Without `--usage-file`, `max_downloads` counters are in memory and reset on restart. With it, counters are written atomically after each committed download and expired entries are dropped on load. The file contains token IDs only, not token contents, and must not be shared between replicas.
+- Range requests share a slot only for `--session-ttl` after the counted download starts. Resuming later consumes another slot.
 - Download tokens are bearer credentials in the URL path; reverse proxies and access logs will record them. Prefer short TTLs and restrict `/download/` logging where possible.
 - Metrics include request counts, per-reason rejections, bytes sent, aborted streams, active streams and live rate-limiter entries. Rejections are labelled `expired`, `ip_mismatch`, `asn_mismatch`, `invalid`, `limit`, `concurrency`, `ssrf` and `upstream`.
+
+## Known limitations
+
+- `--proxy-from-env` reduces DNS-rebinding protection because the proxy resolves the target again.
+- Within `--session-ttl` of a counted download, range requests share its slot and can be repeated. This is the cost of supporting parallel resumable downloads.
+- A usage file is owned by a single process; the in-memory store is the only supported mode for multi-replica deployments.
 
 ## Packages
 

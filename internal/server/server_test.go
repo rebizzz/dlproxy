@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -528,5 +529,111 @@ func TestASNHeaderIgnoredFromNonCDNProxy(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status=%d, want 403", rec.Code)
+	}
+}
+
+func TestFileUsageStorePersistsCommittedDownloads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	now := time.Now().UTC()
+	store, err := NewFileUsageStore(path, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, ok := store.Reserve(DownloadRequest{
+		ID:        "token-id",
+		Max:       1,
+		ExpiresAt: now.Add(time.Hour),
+		Now:       now,
+	})
+	if !ok {
+		t.Fatal("reserve failed")
+	}
+	lease.Commit()
+
+	reloaded, err := NewFileUsageStore(path, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.Reserve(DownloadRequest{
+		ID:        "token-id",
+		Max:       1,
+		ExpiresAt: now.Add(time.Hour),
+		Now:       now.Add(time.Second),
+	}); ok {
+		t.Fatal("download quota did not survive a restart")
+	}
+	if _, ok := reloaded.Reserve(DownloadRequest{
+		ID:        "token-id",
+		Max:       1,
+		ExpiresAt: now.Add(time.Hour),
+		Now:       now.Add(time.Second),
+		Range:     true,
+	}); !ok {
+		t.Fatal("range continuation should share the persisted session")
+	}
+}
+
+func TestFileUsageStoreDropsExpiredEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	now := time.Now().UTC()
+	store, err := NewFileUsageStore(path, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, ok := store.Reserve(DownloadRequest{
+		ID:        "expired",
+		Max:       1,
+		ExpiresAt: now.Add(-time.Hour),
+		Now:       now.Add(-2 * time.Hour),
+	})
+	if !ok {
+		t.Fatal("reserve failed")
+	}
+	lease.Commit()
+
+	reloaded, err := NewFileUsageStore(path, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.Reserve(DownloadRequest{
+		ID:        "expired",
+		Max:       1,
+		ExpiresAt: now.Add(time.Hour),
+		Now:       now,
+	}); !ok {
+		t.Fatal("expired quota entry was not dropped")
+	}
+}
+
+func TestRangeContinuationWindowDoesNotSlide(t *testing.T) {
+	store := NewMemoryUsageStore(time.Minute)
+	now := time.Now().UTC()
+	lease, ok := store.Reserve(DownloadRequest{
+		ID:        "token-id",
+		Max:       1,
+		ExpiresAt: now.Add(time.Hour),
+		Now:       now,
+	})
+	if !ok {
+		t.Fatal("reserve failed")
+	}
+	lease.Commit()
+
+	if _, ok := store.Reserve(DownloadRequest{
+		ID: "token-id", Max: 1, ExpiresAt: now.Add(time.Hour), Now: now.Add(30 * time.Second), Range: true,
+	}); !ok {
+		t.Fatal("range continuation inside the window was rejected")
+	}
+	if _, ok := store.Reserve(DownloadRequest{
+		ID: "token-id", Max: 1, ExpiresAt: now.Add(time.Hour), Now: now.Add(90 * time.Second), Range: true,
+	}); ok {
+		t.Fatal("range continuation extended the session window")
+	}
+}
+
+func TestFileUsageStoreRejectsUnwritablePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "usage.json")
+	if _, err := NewFileUsageStore(path, time.Minute, nil); err == nil {
+		t.Fatal("expected a missing directory to be rejected")
 	}
 }

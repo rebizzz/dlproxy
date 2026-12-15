@@ -115,6 +115,7 @@ type serveConfig struct {
 	allowedPorts         []int
 	trustedProxies       []netip.Prefix
 	trustedCDNProxies    []netip.Prefix
+	usageFile            string
 	logLevel             string
 }
 
@@ -169,6 +170,7 @@ func loadServeConfig(args []string, stderr io.Writer) (serveConfig, error) {
 	trustedRaw := fs.String("trusted-proxies", os.Getenv("DLPROXY_TRUSTED_PROXIES"), "comma-separated CIDRs allowed to set X-Forwarded-For")
 	trustedCDNRaw := fs.String("trusted-cdn-proxies", os.Getenv("DLPROXY_TRUSTED_CDN_PROXIES"), "comma-separated CIDRs allowed to set CF-Connecting-* headers")
 	fs.BoolVar(&cfg.proxyFromEnvironment, "proxy-from-env", cfg.proxyFromEnvironment, "honor HTTP_PROXY/HTTPS_PROXY for upstream requests")
+	fs.StringVar(&cfg.usageFile, "usage-file", os.Getenv("DLPROXY_USAGE_FILE"), "path for persistent max_downloads state (empty = in-memory)")
 	fs.DurationVar(&cfg.requestTimeout, "request-timeout", cfg.requestTimeout, "total upstream request timeout (0 = no deadline)")
 	fs.DurationVar(&cfg.dialTimeout, "dial-timeout", cfg.dialTimeout, "upstream dial timeout")
 	fs.StringVar(&cfg.logLevel, "log-level", envOr("DLPROXY_LOG_LEVEL", "info"), "debug, info, warn, or error")
@@ -233,6 +235,14 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		Logger:               logger,
 	})
 
+	usageStore := server.UsageStore(server.NewMemoryUsageStore(cfg.sessionTTL))
+	if cfg.usageFile != "" {
+		usageStore, err = server.NewFileUsageStore(cfg.usageFile, cfg.sessionTTL, logger)
+		if err != nil {
+			return fmt.Errorf("usage-file: %w", err)
+		}
+	}
+
 	srv, err := server.New(server.Config{
 		Keys:              keyRing,
 		Streamer:          streamer,
@@ -243,6 +253,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		SessionTTL:        cfg.sessionTTL,
 		TrustedProxies:    cfg.trustedProxies,
 		TrustedCDNProxies: cfg.trustedCDNProxies,
+		UsageStore:        usageStore,
 		Logger:            logger,
 	})
 	if err != nil {
@@ -347,20 +358,9 @@ func loadKeyRing() (*token.KeyRing, error) {
 	}
 
 	if raw := os.Getenv("DLPROXY_KEYS"); raw != "" {
-		secrets := make(map[int]string)
-		for _, pair := range strings.Split(raw, ",") {
-			idRaw, secret, ok := strings.Cut(strings.TrimSpace(pair), ":")
-			if !ok {
-				return nil, fmt.Errorf("invalid DLPROXY_KEYS entry %q (want id:secret)", pair)
-			}
-			id, err := strconv.Atoi(strings.TrimSpace(idRaw))
-			if err != nil {
-				return nil, fmt.Errorf("invalid key id %q: %w", idRaw, err)
-			}
-			if _, exists := secrets[id]; exists {
-				return nil, fmt.Errorf("duplicate key id %d", id)
-			}
-			secrets[id] = secret
+		secrets, err := parseKeys(raw)
+		if err != nil {
+			return nil, err
 		}
 		return token.NewKeyRing(activeID, secrets)
 	}
@@ -370,6 +370,79 @@ func loadKeyRing() (*token.KeyRing, error) {
 		return nil, errors.New("set DLPROXY_SECRET or DLPROXY_KEYS")
 	}
 	return token.NewKeyRing(activeID, map[int]string{activeID: secret})
+}
+
+func parseKeys(raw string) (map[int]string, error) {
+	secrets := make(map[int]string)
+	for _, entry := range splitKeys(raw) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return nil, errors.New("empty DLPROXY_KEYS entry")
+		}
+		idRaw, secret, ok := strings.Cut(entry, ":")
+		if !ok {
+			return nil, fmt.Errorf("invalid DLPROXY_KEYS entry %q (want id:secret)", entry)
+		}
+		id, err := strconv.Atoi(strings.TrimSpace(idRaw))
+		if err != nil {
+			return nil, fmt.Errorf("invalid key id %q: %w", idRaw, err)
+		}
+		if _, exists := secrets[id]; exists {
+			return nil, fmt.Errorf("duplicate key id %d", id)
+		}
+		secrets[id] = unescapeKey(secret)
+	}
+	return secrets, nil
+}
+
+// splitKeys splits on commas that are not escaped by a backslash.
+func splitKeys(raw string) []string {
+	var entries []string
+	var entry strings.Builder
+	escaped := false
+	for _, r := range raw {
+		switch {
+		case escaped:
+			entry.WriteRune('\\')
+			entry.WriteRune(r)
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == ',':
+			entries = append(entries, entry.String())
+			entry.Reset()
+		default:
+			entry.WriteRune(r)
+		}
+	}
+	if escaped {
+		entry.WriteRune('\\')
+	}
+	return append(entries, entry.String())
+}
+
+func unescapeKey(secret string) string {
+	var b strings.Builder
+	escaped := false
+	for _, r := range secret {
+		if escaped {
+			if r != ',' && r != '\\' {
+				b.WriteRune('\\')
+			}
+			b.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if escaped {
+		b.WriteRune('\\')
+	}
+	return b.String()
 }
 
 func parseCIDRs(raw string) ([]netip.Prefix, error) {

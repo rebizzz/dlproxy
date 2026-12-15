@@ -120,12 +120,35 @@ func TestRunMintJSON(t *testing.T) {
 	}
 }
 
+func TestParseKeysWithEscapes(t *testing.T) {
+	secrets, err := parseKeys(`1:0123456789abcde\,,2:back\\slash0123456789`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := secrets[1]; got != "0123456789abcde," {
+		t.Fatalf("key 1 = %q", got)
+	}
+	if got := secrets[2]; got != `back\slash0123456789` {
+		t.Fatalf("key 2 = %q", got)
+	}
+
+	for _, raw := range []string{"1", "1:a,,2:b", "x:secret"} {
+		if _, err := parseKeys(raw); err == nil {
+			t.Fatalf("expected %q to be rejected", raw)
+		}
+	}
+}
+
 func TestLoadServeConfig(t *testing.T) {
 	t.Setenv("DLPROXY_TTL", "2h")
 	t.Setenv("DLPROXY_TRUSTED_PROXIES", "10.0.0.0/8")
+	t.Setenv("DLPROXY_USAGE_FILE", "/var/lib/dlproxy/usage.json")
 	cfg, err := loadServeConfig([]string{"-max-concurrent-per-ip", "3", "-allowed-ports", "443"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.usageFile != "/var/lib/dlproxy/usage.json" {
+		t.Fatalf("usage file = %q", cfg.usageFile)
 	}
 	if cfg.ttl != 2*time.Hour {
 		t.Fatalf("ttl=%v", cfg.ttl)

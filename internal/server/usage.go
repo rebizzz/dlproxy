@@ -34,10 +34,17 @@ type usageEntry struct {
 	sessionUntil time.Time
 }
 
+type usageSnapshot struct {
+	Committed    int       `json:"committed"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	SessionUntil time.Time `json:"session_until"`
+}
+
 type MemoryUsageStore struct {
 	mu         sync.Mutex
 	entries    map[string]*usageEntry
 	sessionTTL time.Duration
+	onChange   func(map[string]usageSnapshot)
 }
 
 func NewMemoryUsageStore(sessionTTL time.Duration) *MemoryUsageStore {
@@ -89,6 +96,27 @@ func (m *MemoryUsageStore) pruneLocked(now time.Time) {
 	}
 }
 
+func (m *MemoryUsageStore) snapshotLocked() map[string]usageSnapshot {
+	out := make(map[string]usageSnapshot, len(m.entries))
+	for id, entry := range m.entries {
+		if entry.committed == 0 {
+			continue
+		}
+		out[id] = usageSnapshot{
+			Committed:    entry.committed,
+			ExpiresAt:    entry.expiresAt,
+			SessionUntil: entry.sessionUntil,
+		}
+	}
+	return out
+}
+
+func (m *MemoryUsageStore) notifyLocked() {
+	if m.onChange != nil {
+		m.onChange(m.snapshotLocked())
+	}
+}
+
 type memoryLease struct {
 	store *MemoryUsageStore
 	id    string
@@ -109,6 +137,7 @@ func (l *memoryLease) Commit() {
 		}
 		entry.committed++
 		entry.sessionUntil = l.now.Add(l.store.sessionTTL)
+		l.store.notifyLocked()
 	})
 }
 
