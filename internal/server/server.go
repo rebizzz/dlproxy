@@ -152,7 +152,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfg.Streamer.ServeDownload(w, r, verified.TargetURL, verified.Filename)
+	s.cfg.Streamer.ServeDownloadWithClientIP(w, r, verified.TargetURL, verified.Filename, clientIP)
 }
 
 // ExtractClientIP resolves the client IP, trusting forwarding headers only when

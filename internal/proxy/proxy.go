@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -36,6 +37,8 @@ type Streamer struct {
 	client    *http.Client
 	bytesSent atomic.Uint64
 	active    atomic.Int64
+	ipMu      sync.Mutex
+	ipActive  map[netip.Addr]int
 }
 
 // NewStreamer constructs a Streamer with safe defaults.
@@ -80,8 +83,9 @@ func NewStreamer(opts Options) *Streamer {
 	}
 
 	return &Streamer{
-		opts:   opts,
-		client: client,
+		opts:     opts,
+		client:   client,
+		ipActive: make(map[netip.Addr]int),
 	}
 }
 
@@ -97,6 +101,12 @@ func (s *Streamer) ActiveStreams() int64 {
 
 // ServeDownload streams targetURL to w, preserving Range requests and 206 responses.
 func (s *Streamer) ServeDownload(w http.ResponseWriter, r *http.Request, targetURL, filenameOverride string) {
+	s.ServeDownloadWithClientIP(w, r, targetURL, filenameOverride, peerIPFromRequest(r))
+}
+
+// ServeDownloadWithClientIP streams targetURL to w while enforcing per-IP
+// concurrency limits against the resolved clientIP.
+func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Request, targetURL, filenameOverride string, clientIP netip.Addr) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -113,6 +123,13 @@ func (s *Streamer) ServeDownload(w http.ResponseWriter, r *http.Request, targetU
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
+	}
+
+	if release, ok := s.acquireIPSlot(clientIP); !ok {
+		http.Error(w, "too many concurrent downloads", http.StatusTooManyRequests)
+		return
+	} else if release != nil {
+		defer release()
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, parsed.String(), nil)
@@ -183,6 +200,40 @@ func (s *Streamer) ServeDownload(w http.ResponseWriter, r *http.Request, targetU
 			break
 		}
 	}
+}
+
+func (s *Streamer) acquireIPSlot(ip netip.Addr) (func(), bool) {
+	if s.opts.MaxConcurrentPerIP <= 0 || !ip.IsValid() {
+		return nil, true
+	}
+	ip = ip.Unmap()
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	if s.ipActive[ip] >= s.opts.MaxConcurrentPerIP {
+		return nil, false
+	}
+	s.ipActive[ip]++
+	return func() {
+		s.ipMu.Lock()
+		defer s.ipMu.Unlock()
+		if s.ipActive[ip] <= 1 {
+			delete(s.ipActive, ip)
+		} else {
+			s.ipActive[ip]--
+		}
+	}, true
+}
+
+func peerIPFromRequest(r *http.Request) netip.Addr {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
 }
 
 func copyHeaderIfPresent(dst, src http.Header, key string) {

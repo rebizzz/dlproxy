@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -117,5 +118,59 @@ func TestHealthAndMetrics(t *testing.T) {
 	srv.ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), "dlproxy_bytes_sent_total") {
 		t.Fatalf("metrics=%d body=%q", mRec.Code, mRec.Body.String())
+	}
+}
+
+func TestMaxConcurrentPerIPBehindTrustedProxy(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
+		<-release
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer origin.Close()
+
+	kr, err := token.NewKeyRing(1, map[int]string{1: "test-master-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Config{
+		Keys:           kr,
+		Streamer:       proxy.NewStreamer(proxy.Options{AllowPrivateUpstream: true, MaxConcurrentPerIP: 1}),
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+	})
+
+	tok, err := kr.Seal(token.MintRequest{TargetURL: origin.URL + "/file.bin", TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done1 := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/download/"+tok, nil)
+		req.RemoteAddr = "10.0.0.2:1000"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.77")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		done1 <- rec.Code
+	}()
+
+	<-started
+
+	req2 := httptest.NewRequest(http.MethodGet, "/download/"+tok, nil)
+	req2.RemoteAddr = "10.0.0.3:2000"
+	req2.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for same forwarded client IP, got %d", rec2.Code)
+	}
+
+	close(release)
+	if code := <-done1; code != http.StatusOK {
+		t.Fatalf("first request status=%d, want 200", code)
 	}
 }

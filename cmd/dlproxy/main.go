@@ -45,6 +45,7 @@ func runServe(args []string) {
 	adminToken := fs.String("admin-token", os.Getenv("DLPROXY_ADMIN_TOKEN"), "bearer token for POST /api/mint")
 	ttl := fs.Duration("ttl", 24*time.Hour, "default link TTL")
 	allowPrivate := fs.Bool("allow-private-upstream", os.Getenv("DLPROXY_ALLOW_PRIVATE_UPSTREAM") == "true", "allow loopback/private upstream IPs")
+	maxConcurrent := fs.Int("max-concurrent-per-ip", envIntOr("DLPROXY_MAX_CONCURRENT_PER_IP", 0), "max concurrent downloads per client IP (0 = unlimited)")
 	trustedRaw := fs.String("trusted-proxies", os.Getenv("DLPROXY_TRUSTED_PROXIES"), "comma-separated CIDRs allowed to set X-Forwarded-For / CF-Connecting-IP")
 	_ = fs.Parse(args)
 
@@ -60,6 +61,7 @@ func runServe(args []string) {
 
 	streamer := proxy.NewStreamer(proxy.Options{
 		AllowPrivateUpstream: *allowPrivate,
+		MaxConcurrentPerIP:   *maxConcurrent,
 	})
 	srv := server.New(server.Config{
 		Keys:           kr,
@@ -175,6 +177,17 @@ func parseCIDRs(raw string) ([]netip.Prefix, error) {
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			log.Fatalf("invalid %s: %v", key, err)
+		}
+		return n
 	}
 	return fallback
 }

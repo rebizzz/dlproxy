@@ -145,3 +145,66 @@ func TestSanitizeFilename(t *testing.T) {
 		t.Fatalf("unsafe filename: %q", got)
 	}
 }
+
+func TestMaxConcurrentPerIP(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var firstOnce sync.Once
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			firstOnce.Do(func() { close(started) })
+			<-release
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer origin.Close()
+
+	s := NewStreamer(Options{
+		AllowPrivateUpstream: true,
+		MaxConcurrentPerIP:   1,
+	})
+
+	done1 := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
+		req.RemoteAddr = "198.51.100.10:1111"
+		rec := httptest.NewRecorder()
+		s.ServeDownload(rec, req, origin.URL+"/slow", "")
+		done1 <- rec.Code
+	}()
+
+	<-started
+
+	// Same IP (different port) must be rejected with 429.
+	req2 := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
+	req2.RemoteAddr = "198.51.100.10:2222"
+	rec2 := httptest.NewRecorder()
+	s.ServeDownload(rec2, req2, origin.URL+"/fast", "")
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("same IP concurrent request: status=%d, want 429", rec2.Code)
+	}
+
+	// Different IP must still be allowed.
+	req3 := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
+	req3.RemoteAddr = "203.0.113.5:3333"
+	rec3 := httptest.NewRecorder()
+	s.ServeDownload(rec3, req3, origin.URL+"/fast", "")
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("different IP request: status=%d, want 200", rec3.Code)
+	}
+
+	close(release)
+	if code := <-done1; code != http.StatusOK {
+		t.Fatalf("first request: status=%d, want 200", code)
+	}
+
+	// Slot must be released after first request completes.
+	req4 := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
+	req4.RemoteAddr = "198.51.100.10:4444"
+	rec4 := httptest.NewRecorder()
+	s.ServeDownload(rec4, req4, origin.URL+"/fast", "")
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("post-release request: status=%d, want 200", rec4.Code)
+	}
+}

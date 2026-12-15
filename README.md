@@ -37,6 +37,20 @@ aria2c -x16 -s16 https://dl.example.com/download/<token>
 | `DLPROXY_BASE_URL` | ❌ | Public base URL for minted links |
 | `DLPROXY_TRUSTED_PROXIES` | ❌ | Comma-separated CIDRs for `X-Forwarded-For` / `CF-Connecting-IP` |
 | `DLPROXY_ALLOW_PRIVATE_UPSTREAM` | ❌ | Allow private/loopback upstream IPs (`false`) |
+| `DLPROXY_MAX_CONCURRENT_PER_IP` | ❌ | Max concurrent downloads per client IP (`0` = unlimited) |
+
+## TODO
+
+- [x] AES-256-GCM + HMAC-SHA256 `v1` signed download tokens
+- [x] Key rotation via `DLPROXY_KEYS` and `DLPROXY_ACTIVE_KEY_ID`
+- [x] Zero-buffer streaming with `Range` / `206 Partial Content` and `HEAD` support
+- [x] Client IP / CIDR binding with `TrustedProxies` spoofing protection
+- [x] Dial-time SSRF filtering (loopback, private, link-local, CGNAT, `0.0.0.0/8`)
+- [x] Per-IP concurrent stream limiting (`DLPROXY_MAX_CONCURRENT_PER_IP`)
+- [x] Prometheus `/metrics` and `/healthz` endpoints
+- [ ] Per-IP bandwidth throttling
+- [ ] Optional ASN binding in token claims
+- [ ] One-time / max-download-count tokens
 
 ## License
 
