@@ -144,6 +144,7 @@ func TestIPAndCIDRBinding(t *testing.T) {
 		{"exact ipv4 mismatch", "203.0.113.10", "203.0.113.11", ErrIPMismatch},
 		{"ipv6 /64 match", "2409:40e5:2042:c643::/64", "2409:40e5:2042:c643::99", nil},
 		{"ipv6 /64 mismatch", "2409:40e5:2042:c643::/64", "2409:40e5:2042:c644::1", ErrIPMismatch},
+		{"ipv4-mapped ipv6 match", "203.0.113.10", "::ffff:203.0.113.10", nil},
 		{"missing client ip", "203.0.113.0/24", "", ErrIPMismatch},
 	}
 

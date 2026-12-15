@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -120,11 +121,27 @@ func TestParallelRangeRequests(t *testing.T) {
 
 func TestSSRFBlockedByDefault(t *testing.T) {
 	s := NewStreamer(Options{AllowPrivateUpstream: false})
-	req := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
-	rec := httptest.NewRecorder()
-	s.ServeDownload(rec, req, "http://127.0.0.1:8080/secret", "")
+	for _, target := range []string{
+		"http://127.0.0.1:8080/secret",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.64.0.1/internal",
+		"http://0.1.2.3/local",
+		"file:///etc/passwd",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
+		rec := httptest.NewRecorder()
+		s.ServeDownload(rec, req, target, "")
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
+			t.Fatalf("target %q: expected 403/400, got %d", target, rec.Code)
+		}
+	}
+}
 
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for loopback upstream, got %d", rec.Code)
+func TestSanitizeFilename(t *testing.T) {
+	if got := sanitizeFilename(`..\..\etc\passwd`); got != "passwd" {
+		t.Fatalf("got %q", got)
+	}
+	if got := sanitizeFilename("bad\";\r\nX-Evil: 1.zip"); strings.ContainsAny(got, "\"\r\n;") {
+		t.Fatalf("unsafe filename: %q", got)
 	}
 }
