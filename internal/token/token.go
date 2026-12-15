@@ -26,6 +26,7 @@ var (
 	ErrExpired         = errors.New("token expired")
 	ErrNotYetValid     = errors.New("token not yet valid")
 	ErrIPMismatch      = errors.New("client ip not allowed for token")
+	ErrASNMismatch     = errors.New("client asn not allowed for token")
 	ErrInvalidTarget   = errors.New("invalid target url")
 	ErrInvalidClientIP = errors.New("invalid client ip")
 )
@@ -75,32 +76,40 @@ func deriveKeyPair(secret []byte) keyPair {
 }
 
 type claims struct {
-	V  int    `json:"v"`
-	K  int    `json:"k"`
-	I  int64  `json:"i"`
-	X  int64  `json:"x"`
-	IP string `json:"ip,omitempty"`
-	F  string `json:"f,omitempty"`
-	C  string `json:"c"`
+	V   int    `json:"v"`
+	K   int    `json:"k"`
+	I   int64  `json:"i"`
+	X   int64  `json:"x"`
+	IP  string `json:"ip,omitempty"`
+	AS  uint32 `json:"as,omitempty"`
+	M   int    `json:"m,omitempty"`
+	JTI string `json:"jti,omitempty"`
+	F   string `json:"f,omitempty"`
+	C   string `json:"c"`
 }
 
 // MintRequest describes the parameters embedded into a download token.
 type MintRequest struct {
-	TargetURL string
-	Filename  string
-	ClientIP  string // Optional IP or CIDR prefix (e.g. "203.0.113.0/24")
-	TTL       time.Duration
-	Now       time.Time
+	TargetURL    string
+	Filename     string
+	ClientIP     string // Optional IP or CIDR prefix (e.g. "203.0.113.0/24")
+	ASN          uint32 // Optional client ASN binding
+	MaxDownloads int    // Optional max GET count (0 = unlimited)
+	TTL          time.Duration
+	Now          time.Time
 }
 
 // VerifiedToken holds the decrypted target and metadata after validation.
 type VerifiedToken struct {
-	KeyID     int
-	TargetURL string
-	Filename  string
-	IssuedAt  time.Time
-	ExpiresAt time.Time
-	BoundIP   string
+	ID           string
+	KeyID        int
+	TargetURL    string
+	Filename     string
+	IssuedAt     time.Time
+	ExpiresAt    time.Time
+	BoundIP      string
+	BoundASN     uint32
+	MaxDownloads int
 }
 
 // Seal encrypts the target URL and signs the token payload.
@@ -116,9 +125,21 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 			return "", fmt.Errorf("%w: %v", ErrInvalidClientIP, err)
 		}
 	}
+	if req.MaxDownloads < 0 {
+		return "", errors.New("max_downloads must be non-negative")
+	}
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+
+	var jti string
+	if req.MaxDownloads > 0 {
+		var rawID [12]byte
+		if _, err := io.ReadFull(rand.Reader, rawID[:]); err != nil {
+			return "", err
+		}
+		jti = base64.RawURLEncoding.EncodeToString(rawID[:])
 	}
 
 	kp := kr.keys[kr.activeID]
@@ -128,13 +149,16 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 	}
 
 	c := claims{
-		V:  Version,
-		K:  kr.activeID,
-		I:  now.Unix(),
-		X:  now.Add(req.TTL).Unix(),
-		IP: req.ClientIP,
-		F:  req.Filename,
-		C:  base64.RawURLEncoding.EncodeToString(encrypted),
+		V:   Version,
+		K:   kr.activeID,
+		I:   now.Unix(),
+		X:   now.Add(req.TTL).Unix(),
+		IP:  req.ClientIP,
+		AS:  req.ASN,
+		M:   req.MaxDownloads,
+		JTI: jti,
+		F:   req.Filename,
+		C:   base64.RawURLEncoding.EncodeToString(encrypted),
 	}
 	rawJSON, err := json.Marshal(c)
 	if err != nil {
@@ -151,6 +175,12 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 // Open verifies the token signature, expiration, and optional IP binding, then
 // decrypts the upstream URL.
 func (kr *KeyRing) Open(rawToken string, clientIP netip.Addr, now time.Time) (*VerifiedToken, error) {
+	return kr.OpenWithASN(rawToken, clientIP, 0, now)
+}
+
+// OpenWithASN verifies the token signature, expiration, optional IP binding, and
+// optional ASN binding, then decrypts the upstream URL.
+func (kr *KeyRing) OpenWithASN(rawToken string, clientIP netip.Addr, clientASN uint32, now time.Time) (*VerifiedToken, error) {
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != 3 {
 		return nil, ErrInvalidFormat
@@ -208,6 +238,9 @@ func (kr *KeyRing) Open(rawToken string, clientIP netip.Addr, now time.Time) (*V
 			return nil, ErrIPMismatch
 		}
 	}
+	if c.AS != 0 && clientASN != c.AS {
+		return nil, ErrASNMismatch
+	}
 
 	ciphertext, err := base64.RawURLEncoding.DecodeString(c.C)
 	if err != nil {
@@ -219,12 +252,15 @@ func (kr *KeyRing) Open(rawToken string, clientIP netip.Addr, now time.Time) (*V
 	}
 
 	return &VerifiedToken{
-		KeyID:     c.K,
-		TargetURL: string(plaintext),
-		Filename:  c.F,
-		IssuedAt:  time.Unix(c.I, 0).UTC(),
-		ExpiresAt: time.Unix(c.X, 0).UTC(),
-		BoundIP:   c.IP,
+		ID:           c.JTI,
+		KeyID:        c.K,
+		TargetURL:    string(plaintext),
+		Filename:     c.F,
+		IssuedAt:     time.Unix(c.I, 0).UTC(),
+		ExpiresAt:    time.Unix(c.X, 0).UTC(),
+		BoundIP:      c.IP,
+		BoundASN:     c.AS,
+		MaxDownloads: c.M,
 	}, nil
 }
 

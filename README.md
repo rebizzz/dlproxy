@@ -38,6 +38,7 @@ aria2c -x16 -s16 https://dl.example.com/download/<token>
 | `DLPROXY_TRUSTED_PROXIES` | ❌ | Comma-separated CIDRs for `X-Forwarded-For` / `CF-Connecting-IP` |
 | `DLPROXY_ALLOW_PRIVATE_UPSTREAM` | ❌ | Allow private/loopback upstream IPs (`false`) |
 | `DLPROXY_MAX_CONCURRENT_PER_IP` | ❌ | Max concurrent downloads per client IP (`0` = unlimited) |
+| `DLPROXY_MAX_BYTES_PER_SEC` | ❌ | Max bandwidth per client IP in bytes/sec (`0` = unlimited) |
 
 ## TODO
 
@@ -48,9 +49,11 @@ aria2c -x16 -s16 https://dl.example.com/download/<token>
 - [x] Dial-time SSRF filtering (loopback, private, link-local, CGNAT, `0.0.0.0/8`)
 - [x] Per-IP concurrent stream limiting (`DLPROXY_MAX_CONCURRENT_PER_IP`)
 - [x] Prometheus `/metrics` and `/healthz` endpoints
-- [ ] Per-IP bandwidth throttling
-- [ ] Optional ASN binding in token claims
-- [ ] One-time / max-download-count tokens
+- [x] Per-IP bandwidth throttling (`DLPROXY_MAX_BYTES_PER_SEC`)
+- [x] Optional ASN binding in token claims (`--asn` / `CF-Connecting-ASN`)
+- [x] One-time / max-download-count tokens (`--max-downloads`)
+- [ ] Persistent Redis/SQLite store for `max_downloads` across restarts
+- [ ] Built-in MaxMind/GeoLite2 ASN lookup without reverse proxy headers
 
 ## License
 

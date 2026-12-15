@@ -170,3 +170,34 @@ func TestIPAndCIDRBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestASNAndMaxDownloadsClaims(t *testing.T) {
+	kr, _ := NewKeyRing(1, map[int]string{1: "secret"})
+	now := time.Now().UTC()
+
+	tok, err := kr.Seal(MintRequest{
+		TargetURL:    "https://example.com/a.zip",
+		ASN:          55836,
+		MaxDownloads: 2,
+		TTL:          time.Minute,
+		Now:          now,
+	})
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+
+	if _, err := kr.OpenWithASN(tok, netip.Addr{}, 0, now); !errors.Is(err, ErrASNMismatch) {
+		t.Fatalf("expected ErrASNMismatch for missing ASN, got %v", err)
+	}
+	if _, err := kr.OpenWithASN(tok, netip.Addr{}, 13335, now); !errors.Is(err, ErrASNMismatch) {
+		t.Fatalf("expected ErrASNMismatch for wrong ASN, got %v", err)
+	}
+
+	got, err := kr.OpenWithASN(tok, netip.Addr{}, 55836, now)
+	if err != nil {
+		t.Fatalf("OpenWithASN: %v", err)
+	}
+	if got.BoundASN != 55836 || got.MaxDownloads != 2 || got.ID == "" {
+		t.Fatalf("unexpected verified token: %+v", got)
+	}
+}

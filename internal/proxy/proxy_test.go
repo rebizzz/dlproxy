@@ -208,3 +208,32 @@ func TestMaxConcurrentPerIP(t *testing.T) {
 		t.Fatalf("post-release request: status=%d, want 200", rec4.Code)
 	}
 }
+
+func TestMaxBytesPerSecThrottling(t *testing.T) {
+	// 192 KiB payload with 64 KiB burst and 256 KiB/s rate should take ~0.5s.
+	data := bytes.Repeat([]byte("A"), 192*1024)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "throttled.bin", testModTime, bytes.NewReader(data))
+	}))
+	defer origin.Close()
+
+	s := NewStreamer(Options{
+		AllowPrivateUpstream: true,
+		MaxBytesPerSec:       256 * 1024,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/download/tok", nil)
+	req.RemoteAddr = "198.51.100.50:1234"
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	s.ServeDownload(rec, req, origin.URL+"/throttled.bin", "")
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK || rec.Body.Len() != len(data) {
+		t.Fatalf("status=%d len=%d, want 200 and %d", rec.Code, rec.Body.Len(), len(data))
+	}
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("expected throttled transfer to take >=350ms, took %v", elapsed)
+	}
+}

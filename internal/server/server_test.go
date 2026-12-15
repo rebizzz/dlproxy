@@ -174,3 +174,76 @@ func TestMaxConcurrentPerIPBehindTrustedProxy(t *testing.T) {
 		t.Fatalf("first request status=%d, want 200", code)
 	}
 }
+
+func TestASNBindingAndMaxDownloadsEndToEnd(t *testing.T) {
+	payload := []byte("one-time-asn-bound-payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "secret.bin", time.Unix(1700000000, 0), bytes.NewReader(payload))
+	}))
+	defer origin.Close()
+
+	srv := newTestServer(t, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+
+	mintBody := `{"url":"` + origin.URL + `/secret.bin","asn":55836,"max_downloads":1}`
+	mintReq := httptest.NewRequest(http.MethodPost, "/api/mint", strings.NewReader(mintBody))
+	mintReq.Header.Set("Authorization", "Bearer admin-secret")
+	mintRec := httptest.NewRecorder()
+	srv.ServeHTTP(mintRec, mintReq)
+	if mintRec.Code != http.StatusOK {
+		t.Fatalf("mint status=%d body=%s", mintRec.Code, mintRec.Body.String())
+	}
+	var mr mintResponse
+	if err := json.Unmarshal(mintRec.Body.Bytes(), &mr); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spoofed ASN from untrusted peer must fail.
+	spoofReq := httptest.NewRequest(http.MethodGet, "/download/"+mr.Token, nil)
+	spoofReq.RemoteAddr = "198.51.100.9:1111"
+	spoofReq.Header.Set("CF-Connecting-ASN", "55836")
+	spoofRec := httptest.NewRecorder()
+	srv.ServeHTTP(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("spoofed ASN expected 403, got %d", spoofRec.Code)
+	}
+
+	// Wrong ASN from trusted proxy must fail.
+	wrongReq := httptest.NewRequest(http.MethodGet, "/download/"+mr.Token, nil)
+	wrongReq.RemoteAddr = "10.0.0.2:1111"
+	wrongReq.Header.Set("CF-Connecting-ASN", "13335")
+	wrongRec := httptest.NewRecorder()
+	srv.ServeHTTP(wrongRec, wrongReq)
+	if wrongRec.Code != http.StatusForbidden {
+		t.Fatalf("wrong ASN expected 403, got %d", wrongRec.Code)
+	}
+
+	// HEAD must not consume the single download slot.
+	headReq := httptest.NewRequest(http.MethodHead, "/download/"+mr.Token, nil)
+	headReq.RemoteAddr = "10.0.0.2:1111"
+	headReq.Header.Set("CF-Connecting-ASN", "55836")
+	headRec := httptest.NewRecorder()
+	srv.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD expected 200, got %d", headRec.Code)
+	}
+
+	// First GET with matching ASN succeeds.
+	okReq := httptest.NewRequest(http.MethodGet, "/download/"+mr.Token, nil)
+	okReq.RemoteAddr = "10.0.0.2:1111"
+	okReq.Header.Set("CF-Connecting-ASN", "55836")
+	okRec := httptest.NewRecorder()
+	srv.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK || !bytes.Equal(okRec.Body.Bytes(), payload) {
+		t.Fatalf("first GET failed: status=%d body=%q", okRec.Code, okRec.Body.String())
+	}
+
+	// Second GET exceeds max_downloads=1 and returns 410 Gone.
+	secondReq := httptest.NewRequest(http.MethodGet, "/download/"+mr.Token, nil)
+	secondReq.RemoteAddr = "10.0.0.2:1111"
+	secondReq.Header.Set("CF-Connecting-ASN", "55836")
+	secondRec := httptest.NewRecorder()
+	srv.ServeHTTP(secondRec, secondReq)
+	if secondRec.Code != http.StatusGone {
+		t.Fatalf("second GET expected 410, got %d", secondRec.Code)
+	}
+}

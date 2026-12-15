@@ -27,18 +27,21 @@ type Options struct {
 	RequestTimeout       time.Duration
 	DialTimeout          time.Duration
 	MaxConcurrentPerIP   int
+	MaxBytesPerSec       int64
 	UserAgent            string
 	Client               *http.Client // Optional custom client for tests
 }
 
 // Streamer proxies validated download URLs with full Range/206 support.
 type Streamer struct {
-	opts      Options
-	client    *http.Client
-	bytesSent atomic.Uint64
-	active    atomic.Int64
-	ipMu      sync.Mutex
-	ipActive  map[netip.Addr]int
+	opts       Options
+	client     *http.Client
+	bytesSent  atomic.Uint64
+	active     atomic.Int64
+	ipMu       sync.Mutex
+	ipActive   map[netip.Addr]int
+	ipRateMu   sync.Mutex
+	ipLimiters map[netip.Addr]*rateBucket
 }
 
 // NewStreamer constructs a Streamer with safe defaults.
@@ -83,9 +86,10 @@ func NewStreamer(opts Options) *Streamer {
 	}
 
 	return &Streamer{
-		opts:     opts,
-		client:   client,
-		ipActive: make(map[netip.Addr]int),
+		opts:       opts,
+		client:     client,
+		ipActive:   make(map[netip.Addr]int),
+		ipLimiters: make(map[netip.Addr]*rateBucket),
 	}
 }
 
@@ -181,6 +185,7 @@ func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Requ
 
 	buf := make([]byte, 64*1024)
 	flusher, canFlush := w.(http.Flusher)
+	bucket := s.getIPRateLimiter(clientIP)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
@@ -191,6 +196,11 @@ func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Requ
 			}
 			if canFlush {
 				flusher.Flush()
+			}
+			if bucket != nil {
+				if err := bucket.wait(r.Context(), written); err != nil {
+					return
+				}
 			}
 		}
 		if readErr != nil {
@@ -222,6 +232,70 @@ func (s *Streamer) acquireIPSlot(ip netip.Addr) (func(), bool) {
 			s.ipActive[ip]--
 		}
 	}, true
+}
+
+type rateBucket struct {
+	mu     sync.Mutex
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func (s *Streamer) getIPRateLimiter(ip netip.Addr) *rateBucket {
+	if s.opts.MaxBytesPerSec <= 0 || !ip.IsValid() {
+		return nil
+	}
+	ip = ip.Unmap()
+	s.ipRateMu.Lock()
+	defer s.ipRateMu.Unlock()
+	if b, ok := s.ipLimiters[ip]; ok {
+		return b
+	}
+	rate := float64(s.opts.MaxBytesPerSec)
+	const burst = float64(64 * 1024)
+	b := &rateBucket{
+		rate:   rate,
+		burst:  burst,
+		tokens: burst,
+		last:   time.Now(),
+	}
+	s.ipLimiters[ip] = b
+	return b
+}
+
+func (b *rateBucket) wait(ctx context.Context, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	now := time.Now()
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	b.tokens -= float64(n)
+	var waitDur time.Duration
+	if b.tokens < 0 {
+		waitDur = time.Duration((-b.tokens / b.rate) * float64(time.Second))
+	}
+	b.mu.Unlock()
+
+	if waitDur <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func peerIPFromRequest(r *http.Request) netip.Addr {

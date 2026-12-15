@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,10 +18,59 @@ import (
 	"github.com/rebizzz/dlproxy/internal/token"
 )
 
+// UsageStore tracks download counts for max-download-limited tokens.
+type UsageStore interface {
+	Allow(id string, max int, expiresAt, now time.Time) bool
+}
+
+type usageEntry struct {
+	count     int
+	expiresAt time.Time
+}
+
+// MemoryUsageStore is a thread-safe in-memory UsageStore with lazy expiry pruning.
+type MemoryUsageStore struct {
+	mu      sync.Mutex
+	entries map[string]usageEntry
+}
+
+// NewMemoryUsageStore creates an empty MemoryUsageStore.
+func NewMemoryUsageStore() *MemoryUsageStore {
+	return &MemoryUsageStore{entries: make(map[string]usageEntry)}
+}
+
+// Allow increments the usage counter for id if under max and not expired.
+func (m *MemoryUsageStore) Allow(id string, max int, expiresAt, now time.Time) bool {
+	if max <= 0 || id == "" {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if len(m.entries) > 1024 {
+		for k, v := range m.entries {
+			if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
+				delete(m.entries, k)
+			}
+		}
+	}
+
+	e := m.entries[id]
+	if e.count >= max {
+		return false
+	}
+	e.count++
+	e.expiresAt = expiresAt
+	m.entries[id] = e
+	return true
+}
+
 // Config holds HTTP server settings.
 type Config struct {
 	Keys           *token.KeyRing
 	Streamer       *proxy.Streamer
+	UsageStore     UsageStore
+	ASNLookup      func(netip.Addr) uint32
 	AdminToken     string
 	BaseURL        string
 	DefaultTTL     time.Duration
@@ -42,6 +93,9 @@ func New(cfg Config) *Server {
 	}
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.UsageStore == nil {
+		cfg.UsageStore = NewMemoryUsageStore()
 	}
 	s := &Server{
 		cfg: cfg,
@@ -74,10 +128,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 }
 
 type mintPayload struct {
-	URL        string `json:"url"`
-	Filename   string `json:"filename,omitempty"`
-	ClientIP   string `json:"client_ip,omitempty"`
-	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+	URL          string `json:"url"`
+	Filename     string `json:"filename,omitempty"`
+	ClientIP     string `json:"client_ip,omitempty"`
+	ASN          uint32 `json:"asn,omitempty"`
+	MaxDownloads int    `json:"max_downloads,omitempty"`
+	TTLSeconds   int64  `json:"ttl_seconds,omitempty"`
 }
 
 type mintResponse struct {
@@ -110,11 +166,13 @@ func (s *Server) handleMint(w http.ResponseWriter, r *http.Request) {
 
 	now := s.cfg.Now()
 	tok, err := s.cfg.Keys.Seal(token.MintRequest{
-		TargetURL: body.URL,
-		Filename:  body.Filename,
-		ClientIP:  body.ClientIP,
-		TTL:       ttl,
-		Now:       now,
+		TargetURL:    body.URL,
+		Filename:     body.Filename,
+		ClientIP:     body.ClientIP,
+		ASN:          body.ASN,
+		MaxDownloads: body.MaxDownloads,
+		TTL:          ttl,
+		Now:          now,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -136,9 +194,11 @@ func (s *Server) handleMint(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	s.reqTotal.Add(1)
 	rawTok := r.PathValue("token")
+	now := s.cfg.Now()
 	clientIP := ExtractClientIP(r, s.cfg.TrustedProxies)
+	clientASN := s.resolveClientASN(r, clientIP)
 
-	verified, err := s.cfg.Keys.Open(rawTok, clientIP, s.cfg.Now())
+	verified, err := s.cfg.Keys.OpenWithASN(rawTok, clientIP, clientASN, now)
 	if err != nil {
 		s.errTotal.Add(1)
 		switch {
@@ -146,13 +206,53 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "link expired", http.StatusGone)
 		case errors.Is(err, token.ErrIPMismatch):
 			http.Error(w, "client ip mismatch", http.StatusForbidden)
+		case errors.Is(err, token.ErrASNMismatch):
+			http.Error(w, "client asn mismatch", http.StatusForbidden)
 		default:
 			http.Error(w, "invalid download token", http.StatusForbidden)
 		}
 		return
 	}
 
+	if verified.MaxDownloads > 0 && r.Method == http.MethodGet {
+		if !s.cfg.UsageStore.Allow(verified.ID, verified.MaxDownloads, verified.ExpiresAt, now) {
+			s.errTotal.Add(1)
+			http.Error(w, "download limit reached", http.StatusGone)
+			return
+		}
+	}
+
 	s.cfg.Streamer.ServeDownloadWithClientIP(w, r, verified.TargetURL, verified.Filename, clientIP)
+}
+
+func (s *Server) resolveClientASN(r *http.Request, clientIP netip.Addr) uint32 {
+	if s.cfg.ASNLookup != nil {
+		return s.cfg.ASNLookup(clientIP)
+	}
+	peerIP := peerIPFromAddr(r.RemoteAddr)
+	if isTrustedPeer(peerIP, s.cfg.TrustedProxies) {
+		for _, hdr := range []string{"CF-Connecting-ASN", "X-Client-ASN"} {
+			if raw := strings.TrimSpace(r.Header.Get(hdr)); raw != "" {
+				raw = strings.TrimPrefix(strings.ToUpper(raw), "AS")
+				if asn, err := strconv.ParseUint(raw, 10, 32); err == nil {
+					return uint32(asn)
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func peerIPFromAddr(remoteAddr string) netip.Addr {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
 }
 
 // ExtractClientIP resolves the client IP, trusting forwarding headers only when

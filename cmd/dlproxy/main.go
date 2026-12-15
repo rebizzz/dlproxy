@@ -46,6 +46,7 @@ func runServe(args []string) {
 	ttl := fs.Duration("ttl", 24*time.Hour, "default link TTL")
 	allowPrivate := fs.Bool("allow-private-upstream", os.Getenv("DLPROXY_ALLOW_PRIVATE_UPSTREAM") == "true", "allow loopback/private upstream IPs")
 	maxConcurrent := fs.Int("max-concurrent-per-ip", envIntOr("DLPROXY_MAX_CONCURRENT_PER_IP", 0), "max concurrent downloads per client IP (0 = unlimited)")
+	maxBytesPerSec := fs.Int64("max-bytes-per-sec", envInt64Or("DLPROXY_MAX_BYTES_PER_SEC", 0), "max bandwidth per client IP in bytes/sec (0 = unlimited)")
 	trustedRaw := fs.String("trusted-proxies", os.Getenv("DLPROXY_TRUSTED_PROXIES"), "comma-separated CIDRs allowed to set X-Forwarded-For / CF-Connecting-IP")
 	_ = fs.Parse(args)
 
@@ -62,6 +63,7 @@ func runServe(args []string) {
 	streamer := proxy.NewStreamer(proxy.Options{
 		AllowPrivateUpstream: *allowPrivate,
 		MaxConcurrentPerIP:   *maxConcurrent,
+		MaxBytesPerSec:       *maxBytesPerSec,
 	})
 	srv := server.New(server.Config{
 		Keys:           kr,
@@ -99,6 +101,8 @@ func runMint(args []string) {
 	target := fs.String("url", "", "upstream file URL (required)")
 	filename := fs.String("filename", "", "override Content-Disposition filename")
 	clientIP := fs.String("ip", "", "bind token to client IP or CIDR")
+	asn := fs.Uint("asn", 0, "bind token to client ASN")
+	maxDownloads := fs.Int("max-downloads", 0, "max GET downloads allowed (0 = unlimited)")
 	ttl := fs.Duration("ttl", 24*time.Hour, "token lifetime")
 	baseURL := fs.String("base-url", os.Getenv("DLPROXY_BASE_URL"), "optional base URL prefix")
 	_ = fs.Parse(args)
@@ -111,10 +115,12 @@ func runMint(args []string) {
 		log.Fatalf("key config error: %v", err)
 	}
 	tok, err := kr.Seal(token.MintRequest{
-		TargetURL: *target,
-		Filename:  *filename,
-		ClientIP:  *clientIP,
-		TTL:       *ttl,
+		TargetURL:    *target,
+		Filename:     *filename,
+		ClientIP:     *clientIP,
+		ASN:          uint32(*asn),
+		MaxDownloads: *maxDownloads,
+		TTL:          *ttl,
 	})
 	if err != nil {
 		log.Fatalf("mint failed: %v", err)
@@ -184,6 +190,17 @@ func envOr(key, fallback string) string {
 func envIntOr(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		n, err := strconv.Atoi(v)
+		if err != nil {
+			log.Fatalf("invalid %s: %v", key, err)
+		}
+		return n
+	}
+	return fallback
+}
+
+func envInt64Or(key string, fallback int64) int64 {
+	if v := os.Getenv(key); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
 			log.Fatalf("invalid %s: %v", key, err)
 		}
