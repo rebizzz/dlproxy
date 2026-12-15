@@ -1,59 +1,133 @@
 # dlproxy
 
-A streaming HTTP download proxy in Go that hides upstream file URLs behind AES-256-GCM + HMAC-SHA256 expiring tokens with `Range` / `206` support.
+A streaming HTTP download proxy. Upstream URLs are encrypted inside expiring, signed tokens, so clients only ever see a capability URL.
+
+- AES-256-GCM encrypted target URL, HMAC-SHA256 authenticated token
+- Streaming `GET` / `HEAD` with byte-transparent `Range` and `206` responses
+- Connect-time SSRF protection with port allowlisting
+- Per-client and global concurrency limits, optional per-client bandwidth limit
+- Client IP/CIDR and ASN binding, one-time download quotas
+- Prometheus metrics, structured logs, graceful shutdown
+
+## Quick start
+
+```bash
+export DLPROXY_SECRET="$(openssl rand -base64 32)"
+go build ./cmd/dlproxy
+
+./dlproxy serve --addr :8080
+./dlproxy mint --url https://origin.example.com/file.zip --ttl 6h
+```
+
+The mint command prints a capability URL when `DLPROXY_BASE_URL` is set, otherwise the raw token. Append it to `/download/`:
+
+```bash
+aria2c -x16 -s16 https://dl.example.com/download/<token>
+```
 
 ## Docker
 
 ```bash
 docker run -d \
   -p 8080:8080 \
-  -e DLPROXY_SECRET=your_secret_here \
-  -e DLPROXY_ADMIN_TOKEN=your_admin_token \
+  -e DLPROXY_SECRET="$(openssl rand -base64 32)" \
+  -e DLPROXY_ADMIN_TOKEN=change-me \
   -e DLPROXY_BASE_URL=https://dl.example.com \
   --name dlproxy \
   ghcr.io/rebizzz/dlproxy:latest
 ```
 
-## Usage
+## HTTP API
 
-```bash
-# Start server
-DLPROXY_SECRET=your_secret_here dlproxy serve --addr :8080
+### `POST /api/mint`
 
-# Mint a signed link
-DLPROXY_SECRET=your_secret_here dlproxy mint --url https://origin.example.com/file.zip --ttl 6h
+Requires `Authorization: Bearer $DLPROXY_ADMIN_TOKEN`. Returns `403` when `DLPROXY_ADMIN_TOKEN` is unset.
 
-# Download with aria2c
-aria2c -x16 -s16 https://dl.example.com/download/<token>
+```json
+{
+  "url": "https://origin.example.com/file.zip",
+  "filename": "file.zip",
+  "client_ip": "203.0.113.0/24",
+  "asn": 64500,
+  "max_downloads": 1,
+  "ttl_seconds": 3600
+}
 ```
 
-## Environment Variables
+`url` is required. All other fields are optional. Unknown fields are rejected. `ttl_seconds` must be positive and no larger than `DLPROXY_MAX_TTL`.
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `DLPROXY_SECRET` | ✅ | Master secret (or use `DLPROXY_KEYS=1:old,2:new`) |
-| `DLPROXY_ADDR` | ❌ | Listen address (default `:8080`) |
-| `DLPROXY_ADMIN_TOKEN` | ❌ | Bearer token for `POST /api/mint` |
-| `DLPROXY_BASE_URL` | ❌ | Public base URL for minted links |
-| `DLPROXY_TRUSTED_PROXIES` | ❌ | Comma-separated CIDRs for `X-Forwarded-For` / `CF-Connecting-IP` |
-| `DLPROXY_ALLOW_PRIVATE_UPSTREAM` | ❌ | Allow private/loopback upstream IPs (`false`) |
-| `DLPROXY_MAX_CONCURRENT_PER_IP` | ❌ | Max concurrent downloads per client IP (`0` = unlimited) |
-| `DLPROXY_MAX_BYTES_PER_SEC` | ❌ | Max bandwidth per client IP in bytes/sec (`0` = unlimited) |
+Response:
 
-## TODO
+```json
+{
+  "token": "v1.<payload>.<signature>",
+  "url": "https://dl.example.com/download/v1.<payload>.<signature>",
+  "expires_at": 1766000000
+}
+```
 
-- [x] AES-256-GCM + HMAC-SHA256 `v1` signed download tokens
-- [x] Key rotation via `DLPROXY_KEYS` and `DLPROXY_ACTIVE_KEY_ID`
-- [x] Zero-buffer streaming with `Range` / `206 Partial Content` and `HEAD` support
-- [x] Client IP / CIDR binding with `TrustedProxies` spoofing protection
-- [x] Dial-time SSRF filtering (loopback, private, link-local, CGNAT, `0.0.0.0/8`)
-- [x] Per-IP concurrent stream limiting (`DLPROXY_MAX_CONCURRENT_PER_IP`)
-- [x] Prometheus `/metrics` and `/healthz` endpoints
-- [x] Per-IP bandwidth throttling (`DLPROXY_MAX_BYTES_PER_SEC`)
-- [x] Optional ASN binding in token claims (`--asn` / `CF-Connecting-ASN`)
-- [x] One-time / max-download-count tokens (`--max-downloads`)
-- [ ] Persistent Redis/SQLite store for `max_downloads` across restarts
-- [ ] Built-in MaxMind/GeoLite2 ASN lookup without reverse proxy headers
+### `GET|HEAD /download/{token}`
+
+Streams the upstream resource. The response always carries `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`. Upstream failures are reported as a generic `502`; upstream URLs and bodies are never relayed.
+
+### `GET /healthz`, `GET /metrics`
+
+Liveness probe and Prometheus text exposition. The container image uses `dlproxy healthcheck`, which probes `/healthz` on the configured listen address.
+
+## Configuration
+
+Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_KEYS` are required for both `serve` and `mint`.
+
+| Environment variable | Flag | Default | Description |
+|---|---|---|---|
+| `DLPROXY_SECRET` | | | Master secret, at least 16 bytes. Use `openssl rand -base64 32`. |
+| `DLPROXY_KEYS` | | | Key ring as `id:secret,id:secret` for rotation. Takes precedence over `DLPROXY_SECRET`. Secrets cannot contain commas. |
+| `DLPROXY_ACTIVE_KEY_ID` | | `1` | Key used to seal new tokens. |
+| `DLPROXY_ADDR` | `--addr` | `:8080` | Listen address. |
+| `DLPROXY_BASE_URL` | `--base-url` | | Public base URL used when minting links. |
+| `DLPROXY_ADMIN_TOKEN` | `--admin-token` | | Bearer token for `/api/mint`. Minting is disabled when empty. |
+| `DLPROXY_TTL` | `--ttl` | `24h` | Default token lifetime. |
+| `DLPROXY_MAX_TTL` | `--max-ttl` | `720h` | Upper bound for token lifetime. |
+| `DLPROXY_SESSION_TTL` | `--session-ttl` | `10m` | Window in which range requests share a download slot. |
+| `DLPROXY_ALLOWED_PORTS` | `--allowed-ports` | `80,443` | Upstream ports permitted when SSRF protection is active. |
+| `DLPROXY_ALLOW_PRIVATE_UPSTREAM` | `--allow-private-upstream` | `false` | Allow loopback, private and reserved upstream addresses. |
+| `DLPROXY_TRUSTED_PROXIES` | `--trusted-proxies` | | CIDRs allowed to supply `X-Forwarded-For`. |
+| `DLPROXY_TRUSTED_CDN_PROXIES` | `--trusted-cdn-proxies` | | CIDRs allowed to supply `CF-Connecting-IP` and `CF-Connecting-ASN`. |
+| `DLPROXY_PROXY_FROM_ENV` | `--proxy-from-env` | `false` | Honor `HTTP_PROXY` / `HTTPS_PROXY` for upstream requests. |
+| `DLPROXY_MAX_CONCURRENT_PER_IP` | `--max-concurrent-per-ip` | `16` | Concurrent downloads per IPv4 address or IPv6 /64. `0` disables the limit. |
+| `DLPROXY_MAX_GLOBAL_CONCURRENT` | `--max-global-concurrent` | `512` | Concurrent downloads overall. `0` disables the limit. |
+| `DLPROXY_MAX_BYTES_PER_SEC` | `--max-bytes-per-sec` | `0` | Per-client bandwidth limit in bytes/sec. `0` is unlimited. |
+| `DLPROXY_REQUEST_TIMEOUT` | `--request-timeout` | `0` | Total upstream request deadline. `0` is unlimited. |
+| `DLPROXY_DIAL_TIMEOUT` | `--dial-timeout` | `10s` | Upstream dial timeout. |
+| `DLPROXY_LOG_LEVEL` | `--log-level` | `info` | `debug`, `info`, `warn` or `error`. |
+
+## Security model
+
+**Tokens.** `v1.<base64url(payload)>.<base64url(hmac)>`. The payload is JSON containing the AES-GCM ciphertext of the target URL, expiry, optional IP prefix, ASN, filename and quota. The HMAC is verified before the payload is decoded. Key derivation uses SHA-256 with distinct domain-separation prefixes; keys shorter than 16 bytes are rejected. Clock skew is 30 seconds. Rotating a key only requires adding it under a new ID and moving `DLPROXY_ACTIVE_KEY_ID`.
+
+**SSRF.** The target scheme must be `http` or `https`, and the userinfo component is rejected. Address checks run inside `net.Dialer.ControlContext`, so the IP actually being connected to is validated. Loopback, private, link-local, multicast, unspecified, CGNAT, benchmarking, documentation, NAT64, 6to4 and `240.0.0.0/4` ranges are blocked. Ports default to `80,443`. Redirects are re-validated. With `--proxy-from-env` the dial target is the proxy; in that mode target filtering depends on the proxy.
+
+**Client identity.** `X-Forwarded-For` is honored only when the immediate peer is in `--trusted-proxies`, and the chain is read right to left. `CF-Connecting-IP` and `CF-Connecting-ASN` are honored only when the peer is in `--trusted-cdn-proxies`. Do not put a shared default route in either list.
+
+**Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot. Concurrent range requests from the same client share one session for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots.
+
+**Streaming.** Responses are streamed with a pooled buffer. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file.
+
+## Operational notes
+
+- `max_downloads` state is in memory and resets on restart.
+- Download tokens are bearer credentials in the URL path; reverse proxies and access logs will record them. Prefer short TTLs and restrict `/download/` logging where possible.
+- Metrics include request counts, per-reason rejections, bytes sent, aborted streams, active streams and live rate-limiter entries. Rejections are labelled `expired`, `ip_mismatch`, `asn_mismatch`, `invalid`, `limit`, `concurrency`, `ssrf` and `upstream`.
+
+## Packages
+
+| Package | Responsibility |
+|---|---|
+| `cmd/dlproxy` | CLI, flags/env parsing, HTTP server lifecycle. |
+| `internal/token` | Token format, AEAD, HMAC, key ring, claim validation. |
+| `internal/proxy` | Upstream client, SSRF policy, streaming, limiters. |
+| `internal/server` | Routing, mint API, quotas, metrics, trusted client IP. |
+| `internal/clientip` | Client IP resolution through trusted proxies. |
 
 ## License
 

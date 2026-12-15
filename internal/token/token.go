@@ -3,6 +3,7 @@ package token
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,23 +13,30 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
 
-const Version = 1
+const (
+	Version        = 1
+	maxTokenSize   = 16 << 10
+	clockSkew      = 30 * time.Second
+	minSecretBytes = 16
+)
 
 var (
-	ErrInvalidFormat   = errors.New("invalid token format")
-	ErrUnsupportedVer  = errors.New("unsupported token version")
-	ErrUnknownKey      = errors.New("unknown signing key")
-	ErrBadSignature    = errors.New("invalid token signature")
-	ErrExpired         = errors.New("token expired")
-	ErrNotYetValid     = errors.New("token not yet valid")
-	ErrIPMismatch      = errors.New("client ip not allowed for token")
-	ErrASNMismatch     = errors.New("client asn not allowed for token")
-	ErrInvalidTarget   = errors.New("invalid target url")
-	ErrInvalidClientIP = errors.New("invalid client ip")
+	ErrInvalidFormat       = errors.New("invalid token format")
+	ErrUnsupportedVer      = errors.New("unsupported token version")
+	ErrBadSignature        = errors.New("invalid token signature")
+	ErrExpired             = errors.New("token expired")
+	ErrNotYetValid         = errors.New("token not yet valid")
+	ErrIPMismatch          = errors.New("client ip not allowed for token")
+	ErrASNMismatch         = errors.New("client asn not allowed for token")
+	ErrInvalidTarget       = errors.New("invalid target url")
+	ErrInvalidClientIP     = errors.New("invalid client ip")
+	ErrInvalidTTL          = errors.New("ttl must be positive")
+	ErrInvalidMaxDownloads = errors.New("max_downloads must be non-negative")
 )
 
 type keyPair struct {
@@ -36,14 +44,12 @@ type keyPair struct {
 	hmacKey [32]byte
 }
 
-// KeyRing manages versioned secrets so keys can be rotated without invalidating
-// active downloads.
+// KeyRing holds versioned secrets and is safe for concurrent use.
 type KeyRing struct {
 	activeID int
 	keys     map[int]keyPair
 }
 
-// NewKeyRing builds a KeyRing from key ID -> raw secret strings.
 func NewKeyRing(activeID int, secrets map[int]string) (*KeyRing, error) {
 	if len(secrets) == 0 {
 		return nil, errors.New("at least one secret key is required")
@@ -53,53 +59,56 @@ func NewKeyRing(activeID int, secrets map[int]string) (*KeyRing, error) {
 	}
 	keys := make(map[int]keyPair, len(secrets))
 	for id, raw := range secrets {
-		if raw == "" {
-			return nil, fmt.Errorf("key %d must not be empty", id)
+		if len(raw) < minSecretBytes {
+			return nil, fmt.Errorf("key %d must be at least %d bytes", id, minSecretBytes)
 		}
-		keys[id] = deriveKeyPair([]byte(raw))
+		kp, err := deriveKeyPair([]byte(raw))
+		if err != nil {
+			return nil, fmt.Errorf("key %d: %w", id, err)
+		}
+		keys[id] = kp
 	}
 	return &KeyRing{activeID: activeID, keys: keys}, nil
 }
 
-func deriveKeyPair(secret []byte) keyPair {
+func deriveKeyPair(secret []byte) (keyPair, error) {
 	var kp keyPair
-	h1 := sha256.New()
-	h1.Write([]byte("dlproxy-aes-v1:"))
-	h1.Write(secret)
-	copy(kp.aesKey[:], h1.Sum(nil))
-
-	h2 := sha256.New()
-	h2.Write([]byte("dlproxy-hmac-v1:"))
-	h2.Write(secret)
-	copy(kp.hmacKey[:], h2.Sum(nil))
-	return kp
+	aesKey, err := hkdf.Key(sha256.New, secret, nil, "dlproxy aes key v1", len(kp.aesKey))
+	if err != nil {
+		return keyPair{}, err
+	}
+	hmacKey, err := hkdf.Key(sha256.New, secret, nil, "dlproxy hmac key v1", len(kp.hmacKey))
+	if err != nil {
+		return keyPair{}, err
+	}
+	copy(kp.aesKey[:], aesKey)
+	copy(kp.hmacKey[:], hmacKey)
+	return kp, nil
 }
 
 type claims struct {
-	V   int    `json:"v"`
-	K   int    `json:"k"`
-	I   int64  `json:"i"`
-	X   int64  `json:"x"`
-	IP  string `json:"ip,omitempty"`
-	AS  uint32 `json:"as,omitempty"`
-	M   int    `json:"m,omitempty"`
-	JTI string `json:"jti,omitempty"`
-	F   string `json:"f,omitempty"`
-	C   string `json:"c"`
+	Version      int    `json:"v"`
+	KeyID        int    `json:"k"`
+	IssuedAt     int64  `json:"i"`
+	ExpiresAt    int64  `json:"x"`
+	BoundIP      string `json:"ip,omitempty"`
+	BoundASN     uint32 `json:"as,omitempty"`
+	MaxDownloads int    `json:"m,omitempty"`
+	ID           string `json:"jti,omitempty"`
+	Filename     string `json:"f,omitempty"`
+	Ciphertext   string `json:"c"`
 }
 
-// MintRequest describes the parameters embedded into a download token.
 type MintRequest struct {
 	TargetURL    string
 	Filename     string
-	ClientIP     string // Optional IP or CIDR prefix (e.g. "203.0.113.0/24")
-	ASN          uint32 // Optional client ASN binding
-	MaxDownloads int    // Optional max GET count (0 = unlimited)
+	ClientIP     string
+	ASN          uint32
+	MaxDownloads int
 	TTL          time.Duration
 	Now          time.Time
 }
 
-// VerifiedToken holds the decrypted target and metadata after validation.
 type VerifiedToken struct {
 	ID           string
 	KeyID        int
@@ -112,34 +121,35 @@ type VerifiedToken struct {
 	MaxDownloads int
 }
 
-// Seal encrypts the target URL and signs the token payload.
+// Seal encrypts the target URL into a versioned, signed token.
 func (kr *KeyRing) Seal(req MintRequest) (string, error) {
-	if req.TargetURL == "" {
-		return "", ErrInvalidTarget
+	if err := validateTargetURL(req.TargetURL); err != nil {
+		return "", err
 	}
 	if req.TTL <= 0 {
-		return "", errors.New("ttl must be positive")
+		return "", ErrInvalidTTL
+	}
+	if req.MaxDownloads < 0 {
+		return "", ErrInvalidMaxDownloads
 	}
 	if req.ClientIP != "" {
 		if _, err := parseIPOrPrefix(req.ClientIP); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrInvalidClientIP, err)
 		}
 	}
-	if req.MaxDownloads < 0 {
-		return "", errors.New("max_downloads must be non-negative")
-	}
+
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 
-	var jti string
+	var id string
 	if req.MaxDownloads > 0 {
-		var rawID [12]byte
-		if _, err := io.ReadFull(rand.Reader, rawID[:]); err != nil {
+		var raw [12]byte
+		if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
 			return "", err
 		}
-		jti = base64.RawURLEncoding.EncodeToString(rawID[:])
+		id = base64.RawURLEncoding.EncodeToString(raw[:])
 	}
 
 	kp := kr.keys[kr.activeID]
@@ -148,39 +158,36 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 		return "", err
 	}
 
-	c := claims{
-		V:   Version,
-		K:   kr.activeID,
-		I:   now.Unix(),
-		X:   now.Add(req.TTL).Unix(),
-		IP:  req.ClientIP,
-		AS:  req.ASN,
-		M:   req.MaxDownloads,
-		JTI: jti,
-		F:   req.Filename,
-		C:   base64.RawURLEncoding.EncodeToString(encrypted),
-	}
-	rawJSON, err := json.Marshal(c)
+	payload, err := json.Marshal(claims{
+		Version:      Version,
+		KeyID:        kr.activeID,
+		IssuedAt:     now.Unix(),
+		ExpiresAt:    now.Add(req.TTL).Unix(),
+		BoundIP:      req.ClientIP,
+		BoundASN:     req.ASN,
+		MaxDownloads: req.MaxDownloads,
+		ID:           id,
+		Filename:     req.Filename,
+		Ciphertext:   base64.RawURLEncoding.EncodeToString(encrypted),
+	})
 	if err != nil {
 		return "", err
 	}
 
-	payload := base64.RawURLEncoding.EncodeToString(rawJSON)
-	signingInput := fmt.Sprintf("v%d.%s", Version, payload)
-	sig := computeHMAC(kp.hmacKey[:], []byte(signingInput))
-
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+	body := base64.RawURLEncoding.EncodeToString(payload)
+	signingInput := fmt.Sprintf("v%d.%s", Version, body)
+	signature := computeHMAC(kp.hmacKey[:], []byte(signingInput))
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
 }
 
-// Open verifies the token signature, expiration, and optional IP binding, then
-// decrypts the upstream URL.
 func (kr *KeyRing) Open(rawToken string, clientIP netip.Addr, now time.Time) (*VerifiedToken, error) {
 	return kr.OpenWithASN(rawToken, clientIP, 0, now)
 }
 
-// OpenWithASN verifies the token signature, expiration, optional IP binding, and
-// optional ASN binding, then decrypts the upstream URL.
 func (kr *KeyRing) OpenWithASN(rawToken string, clientIP netip.Addr, clientASN uint32, now time.Time) (*VerifiedToken, error) {
+	if len(rawToken) > maxTokenSize {
+		return nil, ErrInvalidFormat
+	}
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != 3 {
 		return nil, ErrInvalidFormat
@@ -189,48 +196,46 @@ func (kr *KeyRing) OpenWithASN(rawToken string, clientIP netip.Addr, clientASN u
 		return nil, ErrUnsupportedVer
 	}
 
-	rawJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return nil, ErrInvalidFormat
 	}
-	gotSig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return nil, ErrInvalidFormat
-	}
-
-	var c claims
-	if err := json.Unmarshal(rawJSON, &c); err != nil {
-		return nil, ErrInvalidFormat
-	}
-	if c.V != Version {
-		return nil, ErrUnsupportedVer
-	}
-
-	kp, ok := kr.keys[c.K]
-	if !ok {
-		return nil, ErrUnknownKey
 	}
 
 	signingInput := parts[0] + "." + parts[1]
-	expectedSig := computeHMAC(kp.hmacKey[:], []byte(signingInput))
-	if !hmac.Equal(gotSig, expectedSig) {
+	keyID, kp, ok := kr.verifySignature([]byte(signingInput), signature)
+	if !ok {
 		return nil, ErrBadSignature
+	}
+
+	var c claims
+	if err := json.Unmarshal(payload, &c); err != nil {
+		return nil, ErrInvalidFormat
+	}
+	if c.Version != Version || c.KeyID != keyID {
+		return nil, ErrBadSignature
+	}
+	if c.ExpiresAt <= c.IssuedAt {
+		return nil, ErrInvalidFormat
 	}
 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	unixNow := now.Unix()
-	if unixNow > c.X {
+	skew := int64(clockSkew / time.Second)
+	if unixNow > c.ExpiresAt+skew {
 		return nil, ErrExpired
 	}
-	// Allow a small 30s clock skew window on issued-at.
-	if c.I > unixNow+30 {
+	if c.IssuedAt > unixNow+skew {
 		return nil, ErrNotYetValid
 	}
 
-	if c.IP != "" {
-		prefix, err := parseIPOrPrefix(c.IP)
+	if c.BoundIP != "" {
+		prefix, err := parseIPOrPrefix(c.BoundIP)
 		if err != nil {
 			return nil, ErrInvalidClientIP
 		}
@@ -238,11 +243,11 @@ func (kr *KeyRing) OpenWithASN(rawToken string, clientIP netip.Addr, clientASN u
 			return nil, ErrIPMismatch
 		}
 	}
-	if c.AS != 0 && clientASN != c.AS {
+	if c.BoundASN != 0 && clientASN != c.BoundASN {
 		return nil, ErrASNMismatch
 	}
 
-	ciphertext, err := base64.RawURLEncoding.DecodeString(c.C)
+	ciphertext, err := base64.RawURLEncoding.DecodeString(c.Ciphertext)
 	if err != nil {
 		return nil, ErrInvalidFormat
 	}
@@ -252,25 +257,51 @@ func (kr *KeyRing) OpenWithASN(rawToken string, clientIP netip.Addr, clientASN u
 	}
 
 	return &VerifiedToken{
-		ID:           c.JTI,
-		KeyID:        c.K,
+		ID:           c.ID,
+		KeyID:        c.KeyID,
 		TargetURL:    string(plaintext),
-		Filename:     c.F,
-		IssuedAt:     time.Unix(c.I, 0).UTC(),
-		ExpiresAt:    time.Unix(c.X, 0).UTC(),
-		BoundIP:      c.IP,
-		BoundASN:     c.AS,
-		MaxDownloads: c.M,
+		Filename:     c.Filename,
+		IssuedAt:     time.Unix(c.IssuedAt, 0).UTC(),
+		ExpiresAt:    time.Unix(c.ExpiresAt, 0).UTC(),
+		BoundIP:      c.BoundIP,
+		BoundASN:     c.BoundASN,
+		MaxDownloads: c.MaxDownloads,
 	}, nil
+}
+
+func (kr *KeyRing) verifySignature(input, signature []byte) (int, keyPair, bool) {
+	for id, kp := range kr.keys {
+		if hmac.Equal(signature, computeHMAC(kp.hmacKey[:], input)) {
+			return id, kp, true
+		}
+	}
+	return 0, keyPair{}, false
+}
+
+func validateTargetURL(raw string) error {
+	target, err := url.Parse(raw)
+	if err != nil || target.Host == "" {
+		return ErrInvalidTarget
+	}
+	if target.Scheme != "http" && target.Scheme != "https" {
+		return ErrInvalidTarget
+	}
+	if target.User != nil {
+		return ErrInvalidTarget
+	}
+	return nil
 }
 
 func parseIPOrPrefix(s string) (netip.Prefix, error) {
 	if strings.Contains(s, "/") {
-		p, err := netip.ParsePrefix(s)
+		prefix, err := netip.ParsePrefix(s)
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		return p.Masked(), nil
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		return prefix.Masked(), nil
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
@@ -315,6 +346,5 @@ func decryptAESGCM(key, ciphertext []byte) ([]byte, error) {
 		return nil, errors.New("ciphertext too short")
 	}
 	nonce := ciphertext[:aead.NonceSize()]
-	data := ciphertext[aead.NonceSize():]
-	return aead.Open(nil, nonce, data, nil)
+	return aead.Open(nil, nonce, ciphertext[aead.NonceSize():], nil)
 }

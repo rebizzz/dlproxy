@@ -25,7 +25,6 @@ func TestSealAndOpenRoundTrip(t *testing.T) {
 		t.Fatalf("Seal: %v", err)
 	}
 
-	// Ensure the upstream URL is encrypted, not plaintext in the token.
 	if strings.Contains(tok, "storage.internal.example") {
 		t.Fatalf("token leaked target url in plaintext: %s", tok)
 	}
@@ -46,7 +45,7 @@ func TestSealAndOpenRoundTrip(t *testing.T) {
 }
 
 func TestTokenExpiry(t *testing.T) {
-	kr, _ := NewKeyRing(1, map[int]string{1: "secret"})
+	kr, _ := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 
 	tok, err := kr.Seal(MintRequest{
@@ -58,13 +57,16 @@ func TestTokenExpiry(t *testing.T) {
 		t.Fatalf("Seal: %v", err)
 	}
 
-	if _, err := kr.Open(tok, netip.Addr{}, now.Add(61*time.Second)); !errors.Is(err, ErrExpired) {
+	if _, err := kr.Open(tok, netip.Addr{}, now.Add(2*time.Minute)); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expected ErrExpired, got %v", err)
+	}
+	if _, err := kr.Open(tok, netip.Addr{}, now.Add(61*time.Second)); err != nil {
+		t.Fatalf("expected expiry leeway to accept token, got %v", err)
 	}
 }
 
 func TestTamperedTokenRejected(t *testing.T) {
-	kr, _ := NewKeyRing(1, map[int]string{1: "secret"})
+	kr, _ := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
 	now := time.Now().UTC()
 
 	tok, err := kr.Seal(MintRequest{
@@ -77,7 +79,6 @@ func TestTamperedTokenRejected(t *testing.T) {
 	}
 
 	parts := strings.Split(tok, ".")
-	// Flip a character in the signature.
 	sig := []byte(parts[2])
 	if sig[0] == 'A' {
 		sig[0] = 'B'
@@ -94,7 +95,7 @@ func TestTamperedTokenRejected(t *testing.T) {
 func TestKeyRotation(t *testing.T) {
 	now := time.Now().UTC()
 
-	oldRing, _ := NewKeyRing(1, map[int]string{1: "old-secret"})
+	oldRing, _ := NewKeyRing(1, map[int]string{1: "old-secret-0123456789"})
 	tokFromOld, err := oldRing.Seal(MintRequest{
 		TargetURL: "https://example.com/legacy.zip",
 		TTL:       time.Hour,
@@ -105,8 +106,8 @@ func TestKeyRotation(t *testing.T) {
 	}
 
 	rotatedRing, _ := NewKeyRing(2, map[int]string{
-		1: "old-secret",
-		2: "new-secret",
+		1: "old-secret-0123456789",
+		2: "new-secret-0123456789",
 	})
 
 	if _, err := rotatedRing.Open(tokFromOld, netip.Addr{}, now); err != nil {
@@ -131,7 +132,7 @@ func TestKeyRotation(t *testing.T) {
 }
 
 func TestIPAndCIDRBinding(t *testing.T) {
-	kr, _ := NewKeyRing(1, map[int]string{1: "secret"})
+	kr, _ := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
 	now := time.Now().UTC()
 
 	tests := []struct {
@@ -172,7 +173,7 @@ func TestIPAndCIDRBinding(t *testing.T) {
 }
 
 func TestASNAndMaxDownloadsClaims(t *testing.T) {
-	kr, _ := NewKeyRing(1, map[int]string{1: "secret"})
+	kr, _ := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
 	now := time.Now().UTC()
 
 	tok, err := kr.Seal(MintRequest{
@@ -200,4 +201,62 @@ func TestASNAndMaxDownloadsClaims(t *testing.T) {
 	if got.BoundASN != 55836 || got.MaxDownloads != 2 || got.ID == "" {
 		t.Fatalf("unexpected verified token: %+v", got)
 	}
+}
+
+func TestSealValidation(t *testing.T) {
+	kr, err := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tests := []struct {
+		name string
+		req  MintRequest
+		want error
+	}{
+		{"zero ttl", MintRequest{TargetURL: "https://example.com/a", Now: now}, ErrInvalidTTL},
+		{"negative ttl", MintRequest{TargetURL: "https://example.com/a", TTL: -time.Minute, Now: now}, ErrInvalidTTL},
+		{"negative downloads", MintRequest{TargetURL: "https://example.com/a", TTL: time.Minute, MaxDownloads: -1, Now: now}, ErrInvalidMaxDownloads},
+		{"bad scheme", MintRequest{TargetURL: "file:///etc/passwd", TTL: time.Minute, Now: now}, ErrInvalidTarget},
+		{"userinfo", MintRequest{TargetURL: "https://user:pass@example.com/a", TTL: time.Minute, Now: now}, ErrInvalidTarget},
+		{"bad client ip", MintRequest{TargetURL: "https://example.com/a", ClientIP: "nope", TTL: time.Minute, Now: now}, ErrInvalidClientIP},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := kr.Seal(tc.req); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewKeyRingValidation(t *testing.T) {
+	if _, err := NewKeyRing(1, nil); err == nil {
+		t.Fatal("expected empty key map to be rejected")
+	}
+	if _, err := NewKeyRing(2, map[int]string{1: "0123456789abcdef"}); err == nil {
+		t.Fatal("expected missing active key to be rejected")
+	}
+	if _, err := NewKeyRing(1, map[int]string{1: "short"}); err == nil {
+		t.Fatal("expected short secret to be rejected")
+	}
+}
+
+func TestOpenRejectsOversizedAndMalformed(t *testing.T) {
+	kr, _ := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
+	now := time.Now().UTC()
+	for _, raw := range []string{"", "v1", "v2.abc.def", strings.Repeat("a", maxTokenSize+1)} {
+		if _, err := kr.Open(raw, netip.Addr{}, now); err == nil {
+			t.Fatalf("expected %q to be rejected", raw)
+		}
+	}
+}
+
+func FuzzOpen(f *testing.F) {
+	kr, _ := NewKeyRing(1, map[int]string{1: "0123456789abcdef"})
+	now := time.Now().UTC()
+	f.Add("v1.e30.e30")
+	f.Fuzz(func(t *testing.T, raw string) {
+		_, _ = kr.Open(raw, netip.MustParseAddr("203.0.113.1"), now)
+	})
 }

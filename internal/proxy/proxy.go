@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,375 +18,400 @@ import (
 	"time"
 )
 
-var (
-	ErrBlockedScheme  = errors.New("upstream scheme must be http or https")
-	ErrPrivateAddress = errors.New("upstream address resolves to private or loopback range")
-)
+var ErrConcurrency = errors.New("too many concurrent downloads")
 
-// Options configures the streaming download proxy.
+// Options configures the download proxy.
 type Options struct {
 	AllowPrivateUpstream bool
-	RequestTimeout       time.Duration
+	AllowedPorts         []int
+	RequestTimeout       time.Duration // 0 disables the total deadline for long downloads.
 	DialTimeout          time.Duration
 	MaxConcurrentPerIP   int
+	MaxGlobalConcurrent  int
 	MaxBytesPerSec       int64
 	UserAgent            string
-	Client               *http.Client // Optional custom client for tests
+	ProxyFromEnvironment bool
+	Resolver             *net.Resolver
+	Logger               *slog.Logger
 }
 
-// Streamer proxies validated download URLs with full Range/206 support.
 type Streamer struct {
-	opts       Options
-	client     *http.Client
-	bytesSent  atomic.Uint64
-	active     atomic.Int64
-	ipMu       sync.Mutex
-	ipActive   map[netip.Addr]int
-	ipRateMu   sync.Mutex
-	ipLimiters map[netip.Addr]*rateBucket
+	opts         Options
+	client       *http.Client
+	resolver     *net.Resolver
+	logger       *slog.Logger
+	allowedPorts map[int]struct{}
+	bytesSent    atomic.Uint64
+	aborted      atomic.Uint64
+	active       atomic.Int64
+	slots        *concurrencyLimiter
+	bandwidth    *bandwidthLimiter
+	bufPool      sync.Pool
 }
 
-// NewStreamer constructs a Streamer with safe defaults.
+// Result reports the response written to the client.
+type Result struct {
+	Status int
+	Bytes  int64
+	Err    error
+}
+
 func NewStreamer(opts Options) *Streamer {
-	if opts.RequestTimeout <= 0 {
-		opts.RequestTimeout = 0 // No total timeout on multi-GB streams; rely on dial + response header timeouts.
-	}
 	if opts.DialTimeout <= 0 {
 		opts.DialTimeout = 10 * time.Second
 	}
 	if opts.UserAgent == "" {
 		opts.UserAgent = "dlproxy/1.0"
 	}
+	if opts.Resolver == nil {
+		opts.Resolver = net.DefaultResolver
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if opts.MaxConcurrentPerIP < 0 {
+		opts.MaxConcurrentPerIP = 0
+	}
+	if opts.MaxGlobalConcurrent < 0 {
+		opts.MaxGlobalConcurrent = 0
+	}
+	if opts.MaxBytesPerSec < 0 {
+		opts.MaxBytesPerSec = 0
+	}
+	if opts.RequestTimeout < 0 {
+		opts.RequestTimeout = 0
+	}
 
-	client := opts.Client
-	if client == nil {
-		dialer := &net.Dialer{
-			Timeout:   opts.DialTimeout,
-			KeepAlive: 30 * time.Second,
-		}
-		tr := &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if !opts.AllowPrivateUpstream {
-					if err := checkAddrAllowed(ctx, addr); err != nil {
-						return nil, err
-					}
-				}
-				return dialer.DialContext(ctx, network, addr)
-			},
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          128,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 20 * time.Second,
-			DisableCompression:    true,
-		}
-		client = &http.Client{
-			Transport: tr,
-			Timeout:   opts.RequestTimeout,
+	ports := opts.AllowedPorts
+	if len(ports) == 0 {
+		ports = []int{80, 443}
+	}
+	allowed := make(map[int]struct{}, len(ports))
+	for _, port := range ports {
+		if port >= 1 && port <= 65535 {
+			allowed[port] = struct{}{}
 		}
 	}
 
-	return &Streamer{
-		opts:       opts,
-		client:     client,
-		ipActive:   make(map[netip.Addr]int),
-		ipLimiters: make(map[netip.Addr]*rateBucket),
+	s := &Streamer{
+		opts:         opts,
+		resolver:     opts.Resolver,
+		logger:       opts.Logger,
+		allowedPorts: allowed,
+		slots:        newConcurrencyLimiter(opts.MaxConcurrentPerIP, opts.MaxGlobalConcurrent),
+		bandwidth:    newBandwidthLimiter(opts.MaxBytesPerSec),
+	}
+	s.bufPool.New = func() any {
+		buf := make([]byte, bufferSize(opts.MaxBytesPerSec))
+		return &buf
+	}
+	s.client = s.newClient()
+	return s
+}
+
+func (s *Streamer) newClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   s.opts.DialTimeout,
+		KeepAlive: 30 * time.Second,
+		Resolver:  s.resolver,
+	}
+	if !s.opts.AllowPrivateUpstream && !s.opts.ProxyFromEnvironment {
+		dialer.ControlContext = s.checkDialAddress
+	}
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		DisableCompression:    true,
+	}
+	if s.opts.ProxyFromEnvironment {
+		transport.Proxy = http.ProxyFromEnvironment
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   s.opts.RequestTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if s.opts.AllowPrivateUpstream {
+				return nil
+			}
+			_, err := s.validateTarget(req.Context(), req.URL.String())
+			return err
+		},
 	}
 }
 
-// BytesSent returns total streamed payload bytes.
 func (s *Streamer) BytesSent() uint64 {
 	return s.bytesSent.Load()
 }
 
-// ActiveStreams returns the number of in-flight upstream streams.
 func (s *Streamer) ActiveStreams() int64 {
 	return s.active.Load()
 }
 
-// ServeDownload streams targetURL to w, preserving Range requests and 206 responses.
-func (s *Streamer) ServeDownload(w http.ResponseWriter, r *http.Request, targetURL, filenameOverride string) {
-	s.ServeDownloadWithClientIP(w, r, targetURL, filenameOverride, peerIPFromRequest(r))
+func (s *Streamer) AbortedStreams() uint64 {
+	return s.aborted.Load()
 }
 
-// ServeDownloadWithClientIP streams targetURL to w while enforcing per-IP
-// concurrency limits against the resolved clientIP.
-func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Request, targetURL, filenameOverride string, clientIP netip.Addr) {
+func (s *Streamer) LimiterEntries() int {
+	return s.bandwidth.size()
+}
+
+// ServeDownloadWithClientIP streams targetURL to w, enforcing limits for clientIP.
+// Truncated streams abort the connection.
+func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Request, targetURL, filename string, clientIP netip.Addr) Result {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+		w.Header().Set("Allow", "GET, HEAD")
+		return writeError(w, http.StatusMethodNotAllowed, "method not allowed", nil)
 	}
 
-	parsed, err := url.Parse(targetURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		http.Error(w, ErrBlockedScheme.Error(), http.StatusBadRequest)
-		return
+	release, ok := s.slots.acquire(clientIP)
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		return writeError(w, http.StatusServiceUnavailable, "too many concurrent downloads", ErrConcurrency)
 	}
+	defer release()
 
-	if !s.opts.AllowPrivateUpstream {
-		if err := checkURLHostAllowed(r.Context(), parsed); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
-	}
-
-	if release, ok := s.acquireIPSlot(clientIP); !ok {
-		http.Error(w, "too many concurrent downloads", http.StatusTooManyRequests)
-		return
-	} else if release != nil {
-		defer release()
-	}
-
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, parsed.String(), nil)
+	target, err := s.validateTarget(r.Context(), targetURL)
 	if err != nil {
-		http.Error(w, "invalid upstream request", http.StatusBadGateway)
-		return
+		return writeError(w, statusForError(err), publicError(err), err)
+	}
+
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), nil)
+	if err != nil {
+		return writeError(w, http.StatusBadRequest, "invalid upstream request", err)
 	}
 	upReq.Header.Set("User-Agent", s.opts.UserAgent)
-
-	// Forward range & conditional headers for aria2c / curl resume support.
-	for _, h := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
-		if v := r.Header.Get(h); v != "" {
-			upReq.Header.Set(h, v)
-		}
-	}
+	copyRequestHeaders(upReq.Header, r.Header)
 
 	s.active.Add(1)
 	defer s.active.Add(-1)
 
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		if errors.Is(err, ErrPrivateAddress) {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
-		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
-		return
+		s.logger.Warn("upstream request failed", "error", err)
+		return writeError(w, statusForError(err), publicError(err), err)
 	}
 	defer resp.Body.Close()
 
-	copyHeaderIfPresent(w.Header(), resp.Header, "Content-Type")
-	copyHeaderIfPresent(w.Header(), resp.Header, "Content-Length")
-	copyHeaderIfPresent(w.Header(), resp.Header, "Content-Range")
-	copyHeaderIfPresent(w.Header(), resp.Header, "Accept-Ranges")
-	copyHeaderIfPresent(w.Header(), resp.Header, "ETag")
-	copyHeaderIfPresent(w.Header(), resp.Header, "Last-Modified")
-
-	if filenameOverride != "" {
-		safeName := sanitizeFilename(filenameOverride)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
-	} else {
-		copyHeaderIfPresent(w.Header(), resp.Header, "Content-Disposition")
+	if !relayableStatus(resp.StatusCode) {
+		s.logger.Warn("upstream rejected", "status", resp.StatusCode)
+		return writeError(w, http.StatusBadGateway, "upstream unavailable", fmt.Errorf("upstream status %d", resp.StatusCode))
 	}
 
+	s.copyResponseHeaders(w.Header(), resp.Header, target, filename)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(resp.StatusCode)
+
 	if r.Method == http.MethodHead {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+		return Result{Status: resp.StatusCode}
+	}
+
+	n, err := s.stream(w, r, resp, clientIP)
+	if err != nil {
+		s.aborted.Add(1)
+		s.logger.Warn("stream aborted", "error", err, "bytes", n)
+		panic(http.ErrAbortHandler)
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		s.aborted.Add(1)
+		s.logger.Warn("upstream body truncated", "want", resp.ContentLength, "got", n)
+		panic(http.ErrAbortHandler)
+	}
+	return Result{Status: resp.StatusCode, Bytes: n}
+}
+
+func (s *Streamer) stream(w http.ResponseWriter, r *http.Request, resp *http.Response, clientIP netip.Addr) (int64, error) {
+	entry := s.bandwidth.get(clientIP)
+	writer := &streamWriter{
+		ctx:         r.Context(),
+		w:           w,
+		entry:       entry,
+		lastFlush:   time.Now(),
+		flushEvery:  100 * time.Millisecond,
+		flushAlways: resp.ContentLength < 0,
+	}
+	buf := s.bufPool.Get().(*[]byte)
+	defer s.bufPool.Put(buf)
+	n, err := io.CopyBuffer(writer, resp.Body, *buf)
+	s.bytesSent.Add(uint64(n))
+	return n, err
+}
+
+type streamWriter struct {
+	ctx         context.Context
+	w           http.ResponseWriter
+	entry       *rateEntry
+	lastFlush   time.Time
+	flushEvery  time.Duration
+	flushAlways bool
+	rc          *http.ResponseController
+}
+
+func (s *streamWriter) Write(p []byte) (int, error) {
+	if err := s.entry.wait(s.ctx, len(p)); err != nil {
+		return 0, err
+	}
+	n, err := s.w.Write(p)
+	s.entry.touch()
+	if err != nil {
+		return n, err
+	}
+	s.maybeFlush()
+	return n, nil
+}
+
+func (s *streamWriter) maybeFlush() {
+	if !s.flushAlways && time.Since(s.lastFlush) < s.flushEvery {
 		return
 	}
+	if s.rc == nil {
+		s.rc = http.NewResponseController(s.w)
+	}
+	_ = s.rc.Flush()
+	s.lastFlush = time.Now()
+}
 
-	buf := make([]byte, 64*1024)
-	flusher, canFlush := w.(http.Flusher)
-	bucket := s.getIPRateLimiter(clientIP)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			written, writeErr := w.Write(buf[:n])
-			s.bytesSent.Add(uint64(written))
-			if writeErr != nil {
-				return
-			}
-			if canFlush {
-				flusher.Flush()
-			}
-			if bucket != nil {
-				if err := bucket.wait(r.Context(), written); err != nil {
-					return
-				}
-			}
+func writeError(w http.ResponseWriter, status int, message string, err error) Result {
+	http.Error(w, message, status)
+	return Result{Status: status, Err: err}
+}
+
+func statusForError(err error) int {
+	switch {
+	case errors.Is(err, ErrBlockedScheme), errors.Is(err, ErrInvalidTarget):
+		return http.StatusBadRequest
+	case errors.Is(err, ErrPrivateAddress), errors.Is(err, ErrBlockedPort):
+		return http.StatusForbidden
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+func publicError(err error) string {
+	switch {
+	case errors.Is(err, ErrBlockedScheme), errors.Is(err, ErrInvalidTarget):
+		return "invalid upstream url"
+	case errors.Is(err, ErrPrivateAddress), errors.Is(err, ErrBlockedPort):
+		return "upstream address is not allowed"
+	default:
+		return "upstream unavailable"
+	}
+}
+
+func relayableStatus(code int) bool {
+	switch code {
+	case http.StatusOK, http.StatusNoContent, http.StatusPartialContent,
+		http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
+		return true
+	default:
+		return false
+	}
+}
+
+var forwardRequestHeaders = [...]string{
+	"Range", "If-Range", "If-None-Match", "If-Modified-Since",
+}
+
+func copyRequestHeaders(dst, src http.Header) {
+	for _, key := range forwardRequestHeaders {
+		if values := src.Values(key); len(values) > 0 {
+			dst[key] = append([]string(nil), values...)
 		}
-		if readErr != nil {
-			if readErr != io.EOF {
-				return
-			}
-			break
+	}
+}
+
+var forwardResponseHeaders = [...]string{
+	"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
+	"ETag", "Last-Modified", "Content-Encoding",
+}
+
+func (s *Streamer) copyResponseHeaders(dst, src http.Header, target *url.URL, override string) {
+	for _, key := range forwardResponseHeaders {
+		if values := src.Values(key); len(values) > 0 {
+			dst[key] = append([]string(nil), values...)
 		}
 	}
-}
+	if dst.Get("Content-Type") == "" {
+		dst.Set("Content-Type", "application/octet-stream")
+	}
 
-func (s *Streamer) acquireIPSlot(ip netip.Addr) (func(), bool) {
-	if s.opts.MaxConcurrentPerIP <= 0 || !ip.IsValid() {
-		return nil, true
+	name := override
+	if name == "" {
+		name = filenameFromDisposition(src.Get("Content-Disposition"))
 	}
-	ip = ip.Unmap()
-	s.ipMu.Lock()
-	defer s.ipMu.Unlock()
-	if s.ipActive[ip] >= s.opts.MaxConcurrentPerIP {
-		return nil, false
+	if name == "" {
+		name = path.Base(target.Path)
 	}
-	s.ipActive[ip]++
-	return func() {
-		s.ipMu.Lock()
-		defer s.ipMu.Unlock()
-		if s.ipActive[ip] <= 1 {
-			delete(s.ipActive, ip)
-		} else {
-			s.ipActive[ip]--
-		}
-	}, true
-}
-
-type rateBucket struct {
-	mu     sync.Mutex
-	rate   float64
-	burst  float64
-	tokens float64
-	last   time.Time
-}
-
-func (s *Streamer) getIPRateLimiter(ip netip.Addr) *rateBucket {
-	if s.opts.MaxBytesPerSec <= 0 || !ip.IsValid() {
-		return nil
-	}
-	ip = ip.Unmap()
-	s.ipRateMu.Lock()
-	defer s.ipRateMu.Unlock()
-	if b, ok := s.ipLimiters[ip]; ok {
-		return b
-	}
-	rate := float64(s.opts.MaxBytesPerSec)
-	const burst = float64(64 * 1024)
-	b := &rateBucket{
-		rate:   rate,
-		burst:  burst,
-		tokens: burst,
-		last:   time.Now(),
-	}
-	s.ipLimiters[ip] = b
-	return b
-}
-
-func (b *rateBucket) wait(ctx context.Context, n int) error {
-	if n <= 0 {
-		return nil
-	}
-	b.mu.Lock()
-	now := time.Now()
-	elapsed := now.Sub(b.last).Seconds()
-	if elapsed > 0 {
-		b.tokens += elapsed * b.rate
-		if b.tokens > b.burst {
-			b.tokens = b.burst
-		}
-		b.last = now
-	}
-	b.tokens -= float64(n)
-	var waitDur time.Duration
-	if b.tokens < 0 {
-		waitDur = time.Duration((-b.tokens / b.rate) * float64(time.Second))
-	}
-	b.mu.Unlock()
-
-	if waitDur <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(waitDur)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+	if name = sanitizeFilename(name); name != "" {
+		dst.Set("Content-Disposition", attachmentDisposition(name))
 	}
 }
 
-func peerIPFromRequest(r *http.Request) netip.Addr {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func filenameFromDisposition(value string) string {
+	if value == "" {
+		return ""
+	}
+	_, params, err := mime.ParseMediaType(value)
 	if err != nil {
-		host = r.RemoteAddr
+		return ""
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.Addr{}
-	}
-	return ip.Unmap()
-}
-
-func copyHeaderIfPresent(dst, src http.Header, key string) {
-	if v := src.Get(key); v != "" {
-		dst.Set(key, v)
-	}
+	return params["filename"]
 }
 
 func sanitizeFilename(name string) string {
-	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
-	base = strings.Map(func(r rune) rune {
-		if r < 32 || r == '"' || r == ';' {
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = path.Base(name)
+	name = strings.Map(func(r rune) rune {
+		if r < 32 || r == 0x7f || r == '"' || r == ';' || r == '\\' {
 			return -1
 		}
 		return r
-	}, base)
-	if base == "" || base == "." || base == "/" {
+	}, name)
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || name == "/" {
 		return "download.bin"
 	}
-	return base
-}
-
-func checkURLHostAllowed(ctx context.Context, u *url.URL) error {
-	host := u.Hostname()
-	if host == "" {
-		return ErrPrivateAddress
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if isBlockedIP(ip) {
-			return ErrPrivateAddress
+	if len(name) > 150 {
+		ext := path.Ext(name)
+		if len(ext) > 16 {
+			ext = ""
 		}
-		return nil
+		name = strings.ToValidUTF8(name[:150-len(ext)], "") + ext
 	}
-	return checkHostAllowed(ctx, host)
+	return name
 }
 
-func checkAddrAllowed(ctx context.Context, addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
+func attachmentDisposition(name string) string {
+	fallback := asciiFilename(name)
+	if fallback == name {
+		return fmt.Sprintf(`attachment; filename="%s"`, fallback)
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if isBlockedIP(ip) {
-			return ErrPrivateAddress
-		}
-		return nil
-	}
-	return checkHostAllowed(ctx, host)
+	encoded := strings.ReplaceAll(url.PathEscape(name), "'", "%27")
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, encoded)
 }
 
-func checkHostAllowed(ctx context.Context, host string) error {
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return err
-	}
-	for _, ip := range ips {
-		if isBlockedIP(ip) {
-			return ErrPrivateAddress
+func asciiFilename(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r >= 0x20 && r < 0x7f && r != '"' && r != '\\' && r != ';' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
 		}
 	}
-	return nil
-}
-
-var extraBlockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-}
-
-func isBlockedIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-		return true
+	if b.Len() == 0 {
+		return "download.bin"
 	}
-	for _, p := range extraBlockedPrefixes {
-		if p.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return b.String()
 }

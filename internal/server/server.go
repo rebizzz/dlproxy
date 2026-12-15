@@ -1,112 +1,126 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
+
+	"github.com/rebizzz/dlproxy/internal/clientip"
 	"github.com/rebizzz/dlproxy/internal/proxy"
 	"github.com/rebizzz/dlproxy/internal/token"
 )
 
-// UsageStore tracks download counts for max-download-limited tokens.
-type UsageStore interface {
-	Allow(id string, max int, expiresAt, now time.Time) bool
+const (
+	reasonExpired = iota
+	reasonIPMismatch
+	reasonASNMismatch
+	reasonInvalid
+	reasonLimit
+	reasonConcurrency
+	reasonSSRF
+	reasonUpstream
+	reasonCount
+)
+
+var reasonNames = [reasonCount]string{
+	"expired",
+	"ip_mismatch",
+	"asn_mismatch",
+	"invalid",
+	"limit",
+	"concurrency",
+	"ssrf",
+	"upstream",
 }
 
-type usageEntry struct {
-	count     int
-	expiresAt time.Time
-}
-
-// MemoryUsageStore is a thread-safe in-memory UsageStore with lazy expiry pruning.
-type MemoryUsageStore struct {
-	mu      sync.Mutex
-	entries map[string]usageEntry
-}
-
-// NewMemoryUsageStore creates an empty MemoryUsageStore.
-func NewMemoryUsageStore() *MemoryUsageStore {
-	return &MemoryUsageStore{entries: make(map[string]usageEntry)}
-}
-
-// Allow increments the usage counter for id if under max and not expired.
-func (m *MemoryUsageStore) Allow(id string, max int, expiresAt, now time.Time) bool {
-	if max <= 0 || id == "" {
-		return true
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if len(m.entries) > 1024 {
-		for k, v := range m.entries {
-			if !v.expiresAt.IsZero() && now.After(v.expiresAt) {
-				delete(m.entries, k)
-			}
-		}
-	}
-
-	e := m.entries[id]
-	if e.count >= max {
-		return false
-	}
-	e.count++
-	e.expiresAt = expiresAt
-	m.entries[id] = e
-	return true
-}
-
-// Config holds HTTP server settings.
 type Config struct {
-	Keys           *token.KeyRing
-	Streamer       *proxy.Streamer
-	UsageStore     UsageStore
-	ASNLookup      func(netip.Addr) uint32
-	AdminToken     string
-	BaseURL        string
-	DefaultTTL     time.Duration
-	TrustedProxies []netip.Prefix
-	Now            func() time.Time
+	Keys              *token.KeyRing
+	Streamer          *proxy.Streamer
+	UsageStore        UsageStore
+	ASNLookup         func(netip.Addr) uint32
+	AdminToken        string
+	BaseURL           string
+	DefaultTTL        time.Duration
+	MaxTTL            time.Duration
+	SessionTTL        time.Duration
+	TrustedProxies    []netip.Prefix
+	TrustedCDNProxies []netip.Prefix
+	MintLimiter       *rate.Limiter
+	Now               func() time.Time
+	Logger            *slog.Logger
 }
 
-// Server exposes download, minting, health, and metrics endpoints.
 type Server struct {
-	cfg       Config
-	mux       *http.ServeMux
-	reqTotal  atomic.Uint64
-	errTotal  atomic.Uint64
+	cfg         Config
+	mux         *http.ServeMux
+	logger      *slog.Logger
+	mintLimiter *rate.Limiter
+	metrics     metrics
 }
 
-// New constructs a Server with all routes registered.
-func New(cfg Config) *Server {
+type metrics struct {
+	downloads  atomic.Uint64
+	mints      atomic.Uint64
+	rejections [reasonCount]atomic.Uint64
+}
+
+func New(cfg Config) (*Server, error) {
+	if cfg.Keys == nil {
+		return nil, errors.New("server: Keys is required")
+	}
+	if cfg.Streamer == nil {
+		return nil, errors.New("server: Streamer is required")
+	}
 	if cfg.DefaultTTL <= 0 {
 		cfg.DefaultTTL = 24 * time.Hour
+	}
+	if cfg.MaxTTL <= 0 {
+		cfg.MaxTTL = 30 * 24 * time.Hour
+	}
+	if cfg.DefaultTTL > cfg.MaxTTL {
+		return nil, errors.New("server: DefaultTTL exceeds MaxTTL")
+	}
+	if cfg.SessionTTL <= 0 {
+		cfg.SessionTTL = 10 * time.Minute
 	}
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 	if cfg.UsageStore == nil {
-		cfg.UsageStore = NewMemoryUsageStore()
+		cfg.UsageStore = NewMemoryUsageStore(cfg.SessionTTL)
 	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if cfg.MintLimiter == nil {
+		cfg.MintLimiter = rate.NewLimiter(10, 20)
+	}
+
 	s := &Server{
-		cfg: cfg,
-		mux: http.NewServeMux(),
+		cfg:         cfg,
+		mux:         http.NewServeMux(),
+		logger:      cfg.Logger,
+		mintLimiter: cfg.MintLimiter,
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("POST /api/mint", s.handleMint)
 	s.mux.HandleFunc("GET /download/{token}", s.handleDownload)
 	s.mux.HandleFunc("HEAD /download/{token}", s.handleDownload)
-	return s
+	return s, nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -121,10 +135,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintf(w, "# TYPE dlproxy_requests_total counter\ndlproxy_requests_total %d\n", s.reqTotal.Load())
-	fmt.Fprintf(w, "# TYPE dlproxy_errors_total counter\ndlproxy_errors_total %d\n", s.errTotal.Load())
+	fmt.Fprintf(w, "# TYPE dlproxy_downloads_total counter\ndlproxy_downloads_total %d\n", s.metrics.downloads.Load())
+	fmt.Fprintf(w, "# TYPE dlproxy_mints_total counter\ndlproxy_mints_total %d\n", s.metrics.mints.Load())
+	fmt.Fprintf(w, "# TYPE dlproxy_rejections_total counter\n")
+	for i, reason := range reasonNames {
+		fmt.Fprintf(w, "dlproxy_rejections_total{reason=%q} %d\n", reason, s.metrics.rejections[i].Load())
+	}
 	fmt.Fprintf(w, "# TYPE dlproxy_bytes_sent_total counter\ndlproxy_bytes_sent_total %d\n", s.cfg.Streamer.BytesSent())
+	fmt.Fprintf(w, "# TYPE dlproxy_stream_aborts_total counter\ndlproxy_stream_aborts_total %d\n", s.cfg.Streamer.AbortedStreams())
 	fmt.Fprintf(w, "# TYPE dlproxy_active_streams gauge\ndlproxy_active_streams %d\n", s.cfg.Streamer.ActiveStreams())
+	fmt.Fprintf(w, "# TYPE dlproxy_rate_limiters gauge\ndlproxy_rate_limiters %d\n", s.cfg.Streamer.LimiterEntries())
 }
 
 type mintPayload struct {
@@ -133,7 +153,7 @@ type mintPayload struct {
 	ClientIP     string `json:"client_ip,omitempty"`
 	ASN          uint32 `json:"asn,omitempty"`
 	MaxDownloads int    `json:"max_downloads,omitempty"`
-	TTLSeconds   int64  `json:"ttl_seconds,omitempty"`
+	TTLSeconds   *int64 `json:"ttl_seconds,omitempty"`
 }
 
 type mintResponse struct {
@@ -144,24 +164,41 @@ type mintResponse struct {
 
 func (s *Server) handleMint(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.AdminToken == "" {
-		http.Error(w, "mint endpoint disabled", http.StatusForbidden)
+		writeJSONError(w, http.StatusForbidden, "mint endpoint disabled")
 		return
 	}
-	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if auth == r.Header.Get("Authorization") || subtle.ConstantTimeCompare([]byte(auth), []byte(s.cfg.AdminToken)) != 1 {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !s.authorized(r) {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !s.mintLimiter.Allow() {
+		writeJSONError(w, http.StatusTooManyRequests, "too many mint requests")
 		return
 	}
 
 	var body mintPayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
-		http.Error(w, "invalid json body", http.StatusBadRequest)
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if err := ensureEOF(decoder); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
 
 	ttl := s.cfg.DefaultTTL
-	if body.TTLSeconds > 0 {
-		ttl = time.Duration(body.TTLSeconds) * time.Second
+	if body.TTLSeconds != nil {
+		if *body.TTLSeconds <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "ttl_seconds must be positive")
+			return
+		}
+		ttl = time.Duration(*body.TTLSeconds) * time.Second
+	}
+	if ttl > s.cfg.MaxTTL {
+		writeJSONError(w, http.StatusBadRequest, "ttl exceeds maximum")
+		return
 	}
 
 	now := s.cfg.Now()
@@ -175,120 +212,201 @@ func (s *Server) handleMint(w http.ResponseWriter, r *http.Request) {
 		Now:          now,
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		if isInvalidMint(err) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.logger.Error("mint failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "mint failed")
 		return
 	}
 
-	resp := mintResponse{
-		Token:     tok,
-		ExpiresAt: now.Add(ttl).Unix(),
+	s.metrics.mints.Add(1)
+	clientIP := clientip.FromRequest(r, s.cfg.TrustedProxies, s.cfg.TrustedCDNProxies)
+	if body.ASN != 0 && s.cfg.ASNLookup == nil && len(s.cfg.TrustedCDNProxies) == 0 {
+		s.logger.Warn("ASN-bound token minted without an ASN source", "asn", body.ASN)
 	}
+	s.logger.Info("token minted",
+		"target_host", hostOnly(body.URL),
+		"client_ip", clientIP.String(),
+		"remote", r.RemoteAddr,
+		"ttl", ttl.String(),
+		"max_downloads", body.MaxDownloads,
+	)
+
+	resp := mintResponse{Token: tok, ExpiresAt: now.Add(ttl).Unix()}
 	if s.cfg.BaseURL != "" {
 		resp.URL = strings.TrimRight(s.cfg.BaseURL, "/") + "/download/" + tok
 	}
-
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
-	s.reqTotal.Add(1)
-	rawTok := r.PathValue("token")
+	s.metrics.downloads.Add(1)
 	now := s.cfg.Now()
-	clientIP := ExtractClientIP(r, s.cfg.TrustedProxies)
+	clientIP := clientip.FromRequest(r, s.cfg.TrustedProxies, s.cfg.TrustedCDNProxies)
 	clientASN := s.resolveClientASN(r, clientIP)
 
-	verified, err := s.cfg.Keys.OpenWithASN(rawTok, clientIP, clientASN, now)
+	verified, err := s.cfg.Keys.OpenWithASN(r.PathValue("token"), clientIP, clientASN, now)
 	if err != nil {
-		s.errTotal.Add(1)
-		switch {
-		case errors.Is(err, token.ErrExpired):
-			http.Error(w, "link expired", http.StatusGone)
-		case errors.Is(err, token.ErrIPMismatch):
-			http.Error(w, "client ip mismatch", http.StatusForbidden)
-		case errors.Is(err, token.ErrASNMismatch):
-			http.Error(w, "client asn mismatch", http.StatusForbidden)
-		default:
-			http.Error(w, "invalid download token", http.StatusForbidden)
-		}
+		reason := reasonForTokenError(err)
+		s.metrics.rejections[reason].Add(1)
+		s.logger.Warn("download rejected",
+			"reason", reasonNames[reason],
+			"client_ip", clientIP.String(),
+			"error", err,
+		)
+		http.Error(w, tokenErrorMessage(err), tokenStatus(err))
 		return
 	}
 
+	lease := Lease(noopLease{})
 	if verified.MaxDownloads > 0 && r.Method == http.MethodGet {
-		if !s.cfg.UsageStore.Allow(verified.ID, verified.MaxDownloads, verified.ExpiresAt, now) {
-			s.errTotal.Add(1)
+		var ok bool
+		lease, ok = s.cfg.UsageStore.Reserve(DownloadRequest{
+			ID:        verified.ID,
+			Max:       verified.MaxDownloads,
+			ExpiresAt: verified.ExpiresAt,
+			Now:       now,
+			Range:     r.Header.Get("Range") != "",
+		})
+		if !ok {
+			s.metrics.rejections[reasonLimit].Add(1)
+			s.logger.Warn("download limit reached", "token_id", verified.ID, "client_ip", clientIP.String())
 			http.Error(w, "download limit reached", http.StatusGone)
 			return
 		}
 	}
 
-	s.cfg.Streamer.ServeDownloadWithClientIP(w, r, verified.TargetURL, verified.Filename, clientIP)
+	committed := false
+	defer func() {
+		if !committed {
+			lease.Release()
+		}
+	}()
+
+	result := s.cfg.Streamer.ServeDownloadWithClientIP(w, r, verified.TargetURL, verified.Filename, clientIP)
+	if result.Status >= 200 && result.Status < 300 {
+		lease.Commit()
+		committed = true
+		s.logger.Debug("download complete",
+			"token_id", verified.ID,
+			"client_ip", clientIP.String(),
+			"bytes", result.Bytes,
+		)
+		return
+	}
+
+	if reason := reasonForResult(result); reason >= 0 {
+		s.metrics.rejections[reason].Add(1)
+	}
+	s.logger.Warn("download failed",
+		"token_id", verified.ID,
+		"client_ip", clientIP.String(),
+		"status", result.Status,
+		"error", result.Err,
+	)
 }
 
 func (s *Server) resolveClientASN(r *http.Request, clientIP netip.Addr) uint32 {
 	if s.cfg.ASNLookup != nil {
 		return s.cfg.ASNLookup(clientIP)
 	}
-	peerIP := peerIPFromAddr(r.RemoteAddr)
-	if isTrustedPeer(peerIP, s.cfg.TrustedProxies) {
-		for _, hdr := range []string{"CF-Connecting-ASN", "X-Client-ASN"} {
-			if raw := strings.TrimSpace(r.Header.Get(hdr)); raw != "" {
-				raw = strings.TrimPrefix(strings.ToUpper(raw), "AS")
-				if asn, err := strconv.ParseUint(raw, 10, 32); err == nil {
-					return uint32(asn)
-				}
-			}
-		}
+	peer := clientip.Parse(r.RemoteAddr)
+	if !clientip.IsTrusted(peer, s.cfg.TrustedCDNProxies) {
+		return 0
 	}
-	return 0
+	raw := strings.TrimSpace(r.Header.Get("CF-Connecting-ASN"))
+	raw = strings.TrimPrefix(strings.ToUpper(raw), "AS")
+	asn, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(asn)
 }
 
-func peerIPFromAddr(remoteAddr string) netip.Addr {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
+func (s *Server) authorized(r *http.Request) bool {
+	scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return false
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.Addr{}
-	}
-	return ip.Unmap()
+	expected := sha256.Sum256([]byte(s.cfg.AdminToken))
+	actual := sha256.Sum256([]byte(strings.TrimSpace(value)))
+	return subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
 }
 
-// ExtractClientIP resolves the client IP, trusting forwarding headers only when
-// the immediate peer IP belongs to trustedProxies.
-func ExtractClientIP(r *http.Request, trustedProxies []netip.Prefix) netip.Addr {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
+func reasonForTokenError(err error) int {
+	switch {
+	case errors.Is(err, token.ErrExpired):
+		return reasonExpired
+	case errors.Is(err, token.ErrIPMismatch):
+		return reasonIPMismatch
+	case errors.Is(err, token.ErrASNMismatch):
+		return reasonASNMismatch
+	default:
+		return reasonInvalid
 	}
-	peerIP, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.Addr{}
-	}
-	peerIP = peerIP.Unmap()
-
-	if isTrustedPeer(peerIP, trustedProxies) {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-			if addr, err := netip.ParseAddr(cf); err == nil {
-				return addr.Unmap()
-			}
-		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if addr, err := netip.ParseAddr(strings.TrimSpace(first)); err == nil {
-				return addr.Unmap()
-			}
-		}
-	}
-	return peerIP
 }
 
-func isTrustedPeer(ip netip.Addr, trusted []netip.Prefix) bool {
-	for _, p := range trusted {
-		if p.Contains(ip) {
-			return true
-		}
+func reasonForResult(result proxy.Result) int {
+	switch {
+	case result.Status == http.StatusServiceUnavailable:
+		return reasonConcurrency
+	case errors.Is(result.Err, proxy.ErrPrivateAddress), errors.Is(result.Err, proxy.ErrBlockedPort):
+		return reasonSSRF
+	case result.Status >= 500:
+		return reasonUpstream
+	default:
+		return -1
 	}
-	return false
+}
+
+func tokenStatus(err error) int {
+	if errors.Is(err, token.ErrExpired) {
+		return http.StatusGone
+	}
+	return http.StatusForbidden
+}
+
+func tokenErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, token.ErrExpired):
+		return "link expired"
+	case errors.Is(err, token.ErrIPMismatch):
+		return "client ip mismatch"
+	case errors.Is(err, token.ErrASNMismatch):
+		return "client asn mismatch"
+	default:
+		return "invalid download token"
+	}
+}
+
+func isInvalidMint(err error) bool {
+	return errors.Is(err, token.ErrInvalidTarget) ||
+		errors.Is(err, token.ErrInvalidTTL) ||
+		errors.Is(err, token.ErrInvalidMaxDownloads) ||
+		errors.Is(err, token.ErrInvalidClientIP)
+}
+
+func ensureEOF(decoder *json.Decoder) error {
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return errors.New("trailing json")
+	}
+	return nil
+}
+
+func hostOnly(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return parsed.Hostname()
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
