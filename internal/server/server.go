@@ -254,14 +254,14 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	verified, err := s.cfg.Keys.OpenWithASN(r.PathValue("token"), clientIP, clientASN, now)
 	if err != nil {
-		reason := reasonForTokenError(err)
+		reason, status, message := tokenErrorInfo(err)
 		s.metrics.rejections[reason].Add(1)
 		s.logger.Warn("download rejected",
 			"reason", reasonNames[reason],
 			"client_ip", clientIP.String(),
 			"error", err,
 		)
-		http.Error(w, tokenErrorMessage(err), tokenStatus(err))
+		http.Error(w, message, status)
 		return
 	}
 
@@ -340,16 +340,16 @@ func (s *Server) authorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
 }
 
-func reasonForTokenError(err error) int {
+func tokenErrorInfo(err error) (reason, status int, message string) {
 	switch {
 	case errors.Is(err, token.ErrExpired):
-		return reasonExpired
+		return reasonExpired, http.StatusGone, "link expired"
 	case errors.Is(err, token.ErrIPMismatch):
-		return reasonIPMismatch
+		return reasonIPMismatch, http.StatusForbidden, "client ip mismatch"
 	case errors.Is(err, token.ErrASNMismatch):
-		return reasonASNMismatch
+		return reasonASNMismatch, http.StatusForbidden, "client asn mismatch"
 	default:
-		return reasonInvalid
+		return reasonInvalid, http.StatusForbidden, "invalid download token"
 	}
 }
 
@@ -363,26 +363,6 @@ func reasonForResult(result proxy.Result) int {
 		return reasonUpstream
 	default:
 		return -1
-	}
-}
-
-func tokenStatus(err error) int {
-	if errors.Is(err, token.ErrExpired) {
-		return http.StatusGone
-	}
-	return http.StatusForbidden
-}
-
-func tokenErrorMessage(err error) string {
-	switch {
-	case errors.Is(err, token.ErrExpired):
-		return "link expired"
-	case errors.Is(err, token.ErrIPMismatch):
-		return "client ip mismatch"
-	case errors.Is(err, token.ErrASNMismatch):
-		return "client asn mismatch"
-	default:
-		return "invalid download token"
 	}
 }
 

@@ -25,6 +25,8 @@ const (
 	minSecretBytes = 16
 )
 
+var versionTag = fmt.Sprintf("v%d", Version)
+
 var (
 	ErrInvalidFormat       = errors.New("invalid token format")
 	ErrUnsupportedVer      = errors.New("unsupported token version")
@@ -176,7 +178,7 @@ func (kr *KeyRing) Seal(req MintRequest) (string, error) {
 	}
 
 	body := base64.RawURLEncoding.EncodeToString(payload)
-	signingInput := fmt.Sprintf("v%d.%s", Version, body)
+	signingInput := versionTag + "." + body
 	signature := computeHMAC(kp.hmacKey[:], []byte(signingInput))
 	token := signingInput + "." + base64.RawURLEncoding.EncodeToString(signature)
 	if len(token) > maxTokenSize {
@@ -197,7 +199,7 @@ func (kr *KeyRing) OpenWithASN(rawToken string, clientIP netip.Addr, clientASN u
 	if len(parts) != 3 {
 		return nil, ErrInvalidFormat
 	}
-	if parts[0] != fmt.Sprintf("v%d", Version) {
+	if parts[0] != versionTag {
 		return nil, ErrUnsupportedVer
 	}
 

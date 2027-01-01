@@ -403,59 +403,35 @@ func parseKeys(raw string) (map[int]string, error) {
 		if _, exists := secrets[id]; exists {
 			return nil, fmt.Errorf("duplicate key id %d", id)
 		}
-		secrets[id] = unescapeKey(secret)
+		secrets[id] = secret
 	}
 	return secrets, nil
 }
 
-// splitKeys splits on commas that are not escaped by a backslash.
+// splitKeys splits on unescaped commas, resolving \` and \\ escapes in place.
 func splitKeys(raw string) []string {
 	var entries []string
 	var entry strings.Builder
-	escaped := false
-	for _, r := range raw {
-		switch {
-		case escaped:
-			entry.WriteRune('\\')
-			entry.WriteRune(r)
-			escaped = false
-		case r == '\\':
-			escaped = true
-		case r == ',':
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\\' && i+1 < len(raw) {
+			if next := raw[i+1]; next == ',' || next == '\\' {
+				entry.WriteByte(next)
+			} else {
+				entry.WriteByte('\\')
+				entry.WriteByte(next)
+			}
+			i++
+			continue
+		}
+		if c == ',' {
 			entries = append(entries, entry.String())
 			entry.Reset()
-		default:
-			entry.WriteRune(r)
+			continue
 		}
-	}
-	if escaped {
-		entry.WriteRune('\\')
+		entry.WriteByte(c)
 	}
 	return append(entries, entry.String())
-}
-
-func unescapeKey(secret string) string {
-	var b strings.Builder
-	escaped := false
-	for _, r := range secret {
-		if escaped {
-			if r != ',' && r != '\\' {
-				b.WriteRune('\\')
-			}
-			b.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if r == '\\' {
-			escaped = true
-			continue
-		}
-		b.WriteRune(r)
-	}
-	if escaped {
-		b.WriteRune('\\')
-	}
-	return b.String()
 }
 
 func parseCIDRs(raw string) ([]netip.Prefix, error) {
@@ -522,50 +498,29 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func envInt(key string, fallback int) (int, error) {
+func envParse[T any](key string, fallback T, parse func(string) (T, error)) (T, error) {
 	raw := os.Getenv(key)
 	if raw == "" {
 		return fallback, nil
 	}
-	value, err := strconv.Atoi(raw)
+	value, err := parse(raw)
 	if err != nil {
-		return 0, fmt.Errorf("invalid %s: %w", key, err)
+		var zero T
+		return zero, fmt.Errorf("invalid %s: %w", key, err)
 	}
 	return value, nil
 }
 
+func envInt(key string, fallback int) (int, error) { return envParse(key, fallback, strconv.Atoi) }
+
 func envInt64(key string, fallback int64) (int64, error) {
-	raw := os.Getenv(key)
-	if raw == "" {
-		return fallback, nil
-	}
-	value, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid %s: %w", key, err)
-	}
-	return value, nil
+	return envParse(key, fallback, func(raw string) (int64, error) { return strconv.ParseInt(raw, 10, 64) })
 }
 
 func envDuration(key string, fallback time.Duration) (time.Duration, error) {
-	raw := os.Getenv(key)
-	if raw == "" {
-		return fallback, nil
-	}
-	value, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("invalid %s: %w", key, err)
-	}
-	return value, nil
+	return envParse(key, fallback, time.ParseDuration)
 }
 
 func envBool(key string, fallback bool) (bool, error) {
-	raw := os.Getenv(key)
-	if raw == "" {
-		return fallback, nil
-	}
-	value, err := strconv.ParseBool(raw)
-	if err != nil {
-		return false, fmt.Errorf("invalid %s: %w", key, err)
-	}
-	return value, nil
+	return envParse(key, fallback, strconv.ParseBool)
 }

@@ -101,9 +101,9 @@ func (e *rateEntry) wait(ctx context.Context, n int) error {
 	return e.lim.WaitN(ctx, n)
 }
 
-func (e *rateEntry) touch() {
+func (e *rateEntry) touchAt(t time.Time) {
 	if e != nil {
-		e.last.Store(time.Now().UnixNano())
+		e.last.Store(t.UnixNano())
 	}
 }
 
@@ -146,7 +146,7 @@ func (l *bandwidthLimiter) get(ip netip.Addr) *rateEntry {
 		return entry
 	}
 	entry := &rateEntry{lim: rate.NewLimiter(l.rate, l.burst)}
-	entry.touch()
+	entry.touchAt(time.Now())
 	l.entries[key] = entry
 	return entry
 }

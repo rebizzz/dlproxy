@@ -184,7 +184,8 @@ func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Requ
 
 	target, err := s.validateTarget(r.Context(), targetURL)
 	if err != nil {
-		return writeError(w, statusForError(err), publicError(err), err)
+		status, message := upstreamError(err)
+		return writeError(w, status, message, err)
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), nil)
@@ -192,7 +193,7 @@ func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Requ
 		return writeError(w, http.StatusBadRequest, "invalid upstream request", err)
 	}
 	upReq.Header.Set("User-Agent", s.opts.UserAgent)
-	copyRequestHeaders(upReq.Header, r.Header)
+	copyHeaders(upReq.Header, r.Header, forwardRequestHeaders)
 
 	s.active.Add(1)
 	defer s.active.Add(-1)
@@ -200,7 +201,8 @@ func (s *Streamer) ServeDownloadWithClientIP(w http.ResponseWriter, r *http.Requ
 	resp, err := s.client.Do(upReq)
 	if err != nil {
 		s.logger.Warn("upstream request failed", "error", err)
-		return writeError(w, statusForError(err), publicError(err), err)
+		status, message := upstreamError(err)
+		return writeError(w, status, message, err)
 	}
 	defer resp.Body.Close()
 
@@ -251,6 +253,7 @@ func (s *Streamer) stream(w http.ResponseWriter, r *http.Request, resp *http.Res
 		flushEvery:  100 * time.Millisecond,
 		flushAlways: resp.ContentLength < 0,
 		stall:       s.opts.WriteStallTimeout,
+		rc:          http.NewResponseController(w),
 	}
 	buf := s.bufPool.Get().(*[]byte)
 	defer s.bufPool.Put(buf)
@@ -274,31 +277,20 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 	if err := s.entry.wait(s.ctx, len(p)); err != nil {
 		return 0, err
 	}
-	// Deadline per chunk so a stalled client is cut off instead of pinning a slot forever.
-	if s.stall > 0 {
-		if s.rc == nil {
-			s.rc = http.NewResponseController(s.w)
-		}
-		_ = s.rc.SetWriteDeadline(time.Now().Add(s.stall))
-	}
+	// One timestamp per chunk drives the stall deadline (cutting off stalled
+	// clients instead of letting them pin a slot), the idle touch and the flush.
+	now := time.Now()
+	_ = s.rc.SetWriteDeadline(now.Add(s.stall))
 	n, err := s.w.Write(p)
-	s.entry.touch()
+	s.entry.touchAt(now)
 	if err != nil {
 		return n, err
 	}
-	s.maybeFlush()
+	if s.flushAlways || now.Sub(s.lastFlush) >= s.flushEvery {
+		_ = s.rc.Flush()
+		s.lastFlush = now
+	}
 	return n, nil
-}
-
-func (s *streamWriter) maybeFlush() {
-	if !s.flushAlways && time.Since(s.lastFlush) < s.flushEvery {
-		return
-	}
-	if s.rc == nil {
-		s.rc = http.NewResponseController(s.w)
-	}
-	_ = s.rc.Flush()
-	s.lastFlush = time.Now()
 }
 
 func writeError(w http.ResponseWriter, status int, message string, err error) Result {
@@ -306,27 +298,17 @@ func writeError(w http.ResponseWriter, status int, message string, err error) Re
 	return Result{Status: status, Err: err}
 }
 
-func statusForError(err error) int {
+// upstreamError maps a stream error to the status and public message sent to the client.
+func upstreamError(err error) (int, string) {
 	switch {
 	case errors.Is(err, ErrBlockedScheme), errors.Is(err, ErrInvalidTarget):
-		return http.StatusBadRequest
+		return http.StatusBadRequest, "invalid upstream url"
 	case errors.Is(err, ErrPrivateAddress), errors.Is(err, ErrBlockedPort):
-		return http.StatusForbidden
+		return http.StatusForbidden, "upstream address is not allowed"
 	case errors.Is(err, context.DeadlineExceeded):
-		return http.StatusGatewayTimeout
+		return http.StatusGatewayTimeout, "upstream unavailable"
 	default:
-		return http.StatusBadGateway
-	}
-}
-
-func publicError(err error) string {
-	switch {
-	case errors.Is(err, ErrBlockedScheme), errors.Is(err, ErrInvalidTarget):
-		return "invalid upstream url"
-	case errors.Is(err, ErrPrivateAddress), errors.Is(err, ErrBlockedPort):
-		return "upstream address is not allowed"
-	default:
-		return "upstream unavailable"
+		return http.StatusBadGateway, "upstream unavailable"
 	}
 }
 
@@ -340,29 +322,25 @@ func relayableStatus(code int) bool {
 	}
 }
 
-var forwardRequestHeaders = [...]string{
+var forwardRequestHeaders = []string{
 	"Range", "If-Range", "If-None-Match", "If-Modified-Since",
 }
 
-func copyRequestHeaders(dst, src http.Header) {
-	for _, key := range forwardRequestHeaders {
-		if values := src.Values(key); len(values) > 0 {
-			dst[key] = append([]string(nil), values...)
-		}
-	}
-}
-
-var forwardResponseHeaders = [...]string{
+var forwardResponseHeaders = []string{
 	"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
 	"ETag", "Last-Modified", "Content-Encoding",
 }
 
-func (s *Streamer) copyResponseHeaders(dst, src http.Header, target *url.URL, override string) {
-	for _, key := range forwardResponseHeaders {
+func copyHeaders(dst, src http.Header, keys []string) {
+	for _, key := range keys {
 		if values := src.Values(key); len(values) > 0 {
 			dst[key] = append([]string(nil), values...)
 		}
 	}
+}
+
+func (s *Streamer) copyResponseHeaders(dst, src http.Header, target *url.URL, override string) {
+	copyHeaders(dst, src, forwardResponseHeaders)
 	if dst.Get("Content-Type") == "" {
 		dst.Set("Content-Type", "application/octet-stream")
 	}
