@@ -37,6 +37,18 @@ docker run -d \
   ghcr.io/rebizzz/dlproxy:latest
 ```
 
+## Building
+
+`scripts/build.sh` produces size-optimised binaries in `dist/`:
+
+```bash
+./scripts/build.sh                 # current platform, version "dev"
+./scripts/build.sh 1.2.3 --all     # version-tagged, linux/amd64 + linux/arm64 + darwin/arm64 + windows/amd64
+./scripts/build.sh --upx           # additionally pack with UPX (~3 MB instead of ~7.5 MB)
+```
+
+Binaries are built with `-trimpath -ldflags "-s -w"` (~7.5 MB). `--upx` compresses to ~3 MB with `upx --best`, but packed downloaders can trigger antivirus false positives, so published release assets are left unpacked.
+
 ## HTTP API
 
 ### `POST /api/mint`
