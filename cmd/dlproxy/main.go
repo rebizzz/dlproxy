@@ -109,6 +109,7 @@ type serveConfig struct {
 	maxTTL               time.Duration
 	sessionTTL           time.Duration
 	requestTimeout       time.Duration
+	writeStallTimeout    time.Duration
 	dialTimeout          time.Duration
 	maxConcurrentPerIP   int
 	maxGlobalConcurrent  int
@@ -136,6 +137,9 @@ func loadServeConfig(args []string, stderr io.Writer) (serveConfig, error) {
 		return cfg, err
 	}
 	if cfg.requestTimeout, err = envDuration("DLPROXY_REQUEST_TIMEOUT", 0); err != nil {
+		return cfg, err
+	}
+	if cfg.writeStallTimeout, err = envDuration("DLPROXY_WRITE_STALL_TIMEOUT", 30*time.Second); err != nil {
 		return cfg, err
 	}
 	if cfg.dialTimeout, err = envDuration("DLPROXY_DIAL_TIMEOUT", 10*time.Second); err != nil {
@@ -175,6 +179,7 @@ func loadServeConfig(args []string, stderr io.Writer) (serveConfig, error) {
 	fs.BoolVar(&cfg.proxyFromEnvironment, "proxy-from-env", cfg.proxyFromEnvironment, "honor HTTP_PROXY/HTTPS_PROXY for upstream requests")
 	fs.StringVar(&cfg.usageFile, "usage-file", os.Getenv("DLPROXY_USAGE_FILE"), "path for persistent max_downloads state (empty = in-memory)")
 	fs.DurationVar(&cfg.requestTimeout, "request-timeout", cfg.requestTimeout, "total upstream request timeout (0 = no deadline)")
+	fs.DurationVar(&cfg.writeStallTimeout, "write-stall-timeout", cfg.writeStallTimeout, "max time a stalled client write may block before the stream is aborted (<=0 = 30s default)")
 	fs.DurationVar(&cfg.dialTimeout, "dial-timeout", cfg.dialTimeout, "upstream dial timeout")
 	fs.StringVar(&cfg.logLevel, "log-level", envOr("DLPROXY_LOG_LEVEL", "info"), "debug, info, warn, or error")
 	if err := fs.Parse(args); err != nil {
@@ -229,6 +234,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		AllowPrivateUpstream: cfg.allowPrivateUpstream,
 		AllowedPorts:         cfg.allowedPorts,
 		RequestTimeout:       cfg.requestTimeout,
+		WriteStallTimeout:    cfg.writeStallTimeout,
 		DialTimeout:          cfg.dialTimeout,
 		MaxConcurrentPerIP:   cfg.maxConcurrentPerIP,
 		MaxGlobalConcurrent:  cfg.maxGlobalConcurrent,

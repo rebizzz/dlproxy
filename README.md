@@ -99,6 +99,7 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 | `DLPROXY_MAX_GLOBAL_CONCURRENT` | `--max-global-concurrent` | `512` | Concurrent downloads overall. `0` disables the limit. |
 | `DLPROXY_MAX_BYTES_PER_SEC` | `--max-bytes-per-sec` | `0` | Per-client bandwidth limit in bytes/sec. `0` is unlimited. |
 | `DLPROXY_REQUEST_TIMEOUT` | `--request-timeout` | `0` | Total upstream request deadline. `0` is unlimited. |
+| `DLPROXY_WRITE_STALL_TIMEOUT` | `--write-stall-timeout` | `30s` | Max time a stalled client write may block before the stream aborts. `<=0` selects the default. |
 | `DLPROXY_DIAL_TIMEOUT` | `--dial-timeout` | `10s` | Upstream dial timeout. |
 | `DLPROXY_LOG_LEVEL` | `--log-level` | `info` | `debug`, `info`, `warn` or `error`. |
 
@@ -112,7 +113,7 @@ Flags take precedence over environment variables. `DLPROXY_SECRET` and `DLPROXY_
 
 **Quotas.** `max_downloads` is enforced with leases: a slot is reserved before the upstream request and committed only after a successful response. Failed or aborted requests release the slot, and `HEAD` requests never consume one. Range requests share the slot of the last committed download for `--session-ttl`, so parallel `aria2c -x16` downloads do not consume 16 slots. The window is fixed at the start of that download and is not extended by range requests. Set `--usage-file` to persist committed counters across restarts.
 
-**Streaming.** Responses are streamed with a pooled buffer. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file. `416` responses keep the upstream `Content-Range` header but replace the upstream body with a fixed message.
+**Streaming.** Responses are streamed with a pooled buffer. Every write carries a deadline (`--write-stall-timeout`, default 30s), so a client that opens a download and stops reading is disconnected instead of pinning a concurrency slot and upstream connection indefinitely; slow-but-progressing clients refresh the deadline on each write and are never cut off. If the upstream body is shorter than its declared length, or a write fails, the connection is aborted so clients cannot mistake truncation for a complete file. `416` responses keep the upstream `Content-Range` header but replace the upstream body with a fixed message.
 
 ## Operational notes
 

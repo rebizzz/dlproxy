@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -124,6 +125,53 @@ func TestParallelRangeRequests(t *testing.T) {
 	}
 	if s.BytesSent() != uint64(len(data)) {
 		t.Fatalf("BytesSent=%d, want %d", s.BytesSent(), len(data))
+	}
+}
+
+// A client that opens a download and stops reading must be disconnected after
+// WriteStallTimeout instead of pinning a concurrency slot forever.
+func TestWriteStallTimeoutAbortsStalledClient(t *testing.T) {
+	chunk := make([]byte, 64*1024)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		for i := 0; i < 512; i++ { // 32MB, far beyond any client socket buffer
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer origin.Close()
+
+	s := NewStreamer(Options{AllowPrivateUpstream: true, WriteStallTimeout: 300 * time.Millisecond})
+	handlerDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		s.ServeDownloadWithClientIP(w, r, origin.URL+"/big.bin", "", clientAddr("127.0.0.1"))
+	}))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("GET /big.bin HTTP/1.1\r\nHost: stalled\r\n\r\n")); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	// Read nothing: the client stalls. dlproxy must abort via the write deadline.
+
+	select {
+	case <-handlerDone:
+	case <-time.After(8 * time.Second):
+		t.Fatal("stalled client was not disconnected: write stall timeout did not fire")
+	}
+	if s.AbortedStreams() < 1 {
+		t.Fatalf("expected an aborted stream, got %d", s.AbortedStreams())
 	}
 }
 

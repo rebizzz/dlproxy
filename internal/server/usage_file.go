@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// NewFileUsageStore returns a usage store that mirrors committed downloads to
-// path after every mutation, so max_downloads survives a restart. The file is
-// replaced atomically and only records token IDs, never token contents.
+// NewFileUsageStore persists committed counters to path (atomically, token IDs
+// only) so max_downloads survives a restart.
 func NewFileUsageStore(path string, sessionTTL time.Duration, logger *slog.Logger) (*MemoryUsageStore, error) {
 	if path == "" {
 		return nil, errors.New("usage file path is empty")

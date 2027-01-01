@@ -25,6 +25,7 @@ type Options struct {
 	AllowPrivateUpstream bool
 	AllowedPorts         []int
 	RequestTimeout       time.Duration // 0 disables the total deadline for long downloads.
+	WriteStallTimeout    time.Duration // Max block per client write; <=0 => 30s default (slow-read guard).
 	DialTimeout          time.Duration
 	MaxConcurrentPerIP   int
 	MaxGlobalConcurrent  int
@@ -80,6 +81,9 @@ func NewStreamer(opts Options) *Streamer {
 	}
 	if opts.RequestTimeout < 0 {
 		opts.RequestTimeout = 0
+	}
+	if opts.WriteStallTimeout <= 0 {
+		opts.WriteStallTimeout = 30 * time.Second
 	}
 
 	ports := opts.AllowedPorts
@@ -246,6 +250,7 @@ func (s *Streamer) stream(w http.ResponseWriter, r *http.Request, resp *http.Res
 		lastFlush:   time.Now(),
 		flushEvery:  100 * time.Millisecond,
 		flushAlways: resp.ContentLength < 0,
+		stall:       s.opts.WriteStallTimeout,
 	}
 	buf := s.bufPool.Get().(*[]byte)
 	defer s.bufPool.Put(buf)
@@ -261,12 +266,20 @@ type streamWriter struct {
 	lastFlush   time.Time
 	flushEvery  time.Duration
 	flushAlways bool
+	stall       time.Duration
 	rc          *http.ResponseController
 }
 
 func (s *streamWriter) Write(p []byte) (int, error) {
 	if err := s.entry.wait(s.ctx, len(p)); err != nil {
 		return 0, err
+	}
+	// Deadline per chunk so a stalled client is cut off instead of pinning a slot forever.
+	if s.stall > 0 {
+		if s.rc == nil {
+			s.rc = http.NewResponseController(s.w)
+		}
+		_ = s.rc.SetWriteDeadline(time.Now().Add(s.stall))
 	}
 	n, err := s.w.Write(p)
 	s.entry.touch()
